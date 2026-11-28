@@ -1,0 +1,18 @@
+# openhop 3.0.0 dependencies
+# Core GUI & WebView runtime
+pywebview>=5.0.0
+pythonnet>=3.0.0; sys_platform == "win32"
+clr_loader>=0.2.6; sys_platform == "win32"
+pyobjc-core>=10.0; sys_platform == "darwin"
+pyobjc-framework-Cocoa>=10.0; sys_platform == "darwin"
+pyobjc-framework-WebKit>=10.0; sys_platform == "darwin"
+
+# System & process monitoring
+psutil>=5.9.0
+
+# Build tools (only required if building standalone .exe from source)
+pyinstaller>=6.0.0
+pystray>=0.19; sys_platform != "darwin"
+Pillow>=10
+
+# macOS: the pywebview GUI runs, the tray stays off (pystray drives AppKit off the main thread)
