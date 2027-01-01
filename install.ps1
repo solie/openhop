@@ -33,7 +33,7 @@ function Test-IsAdmin {
 
 Write-Host ""
 Write-Host "  ==================================================="
-Write-Host "  openhop 3.3.2 for Windows  ·  openhop.cfd"
+Write-Host "  openhop for Windows  ·  openhop.cfd"
 Write-Host "  based on the original by Avatar (ShadowySphinX)"
 Write-Host "  ==================================================="
 Write-Host ""
@@ -76,6 +76,7 @@ Ok "python: $PyExe"
 
 # ---------------------------------------------------------------- OpenCode CLI
 $OcCandidates = @(
+    (Join-Path $env:LOCALAPPDATA "Programs\ai.opencode.desktop\opencode-cli.exe"),   # OpenCode Desktop 2.6+
     (Join-Path $env:LOCALAPPDATA "Programs\ai.opencode.desktop\resources\opencode-cli.exe"),
     (Join-Path $env:USERPROFILE ".opencode\bin\opencode.exe"),
     (Join-Path $env:LOCALAPPDATA "opencode\opencode.exe"),

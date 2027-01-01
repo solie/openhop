@@ -53,6 +53,7 @@ Ok "background workers stopped"
 
 # 2b. Unwire OpenCode background service proxy env vars
 $OcCandidates = @(
+    (Join-Path $env:LOCALAPPDATA "Programs\ai.opencode.desktop\opencode-cli.exe"),   # OpenCode Desktop 2.6+
     (Join-Path $env:LOCALAPPDATA "Programs\ai.opencode.desktop\resources\opencode-cli.exe"),
     (Join-Path $env:USERPROFILE ".opencode\bin\opencode.exe"),
     (Join-Path $env:LOCALAPPDATA "opencode\opencode.exe"),
@@ -133,6 +134,15 @@ if ((Test-Path $BrandBackup) -and (Test-Path $BrandMeta)) {
     } catch {
         Warn "couldn't put OpenCode's start screen back: $($_.Exception.Message)"
     }
+}
+
+# 5c. openhop's plugin inside OpenCode 2.6+ (only the folder openhop made: its package.json says so)
+$OcConfig = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $env:USERPROFILE ".config" }
+$OcPlugin = Join-Path $OcConfig "opencode\plugins\openhop"
+$OcPluginPkg = Join-Path $OcPlugin "package.json"
+if ((Test-Path $OcPluginPkg) -and ((Get-Content $OcPluginPkg -Raw) -match "openhop-plugin")) {
+    Remove-Item -Path $OcPlugin -Recurse -Force -ErrorAction SilentlyContinue
+    Ok "openhop removed from OpenCode"
 }
 
 # 6. Delete local app data directory

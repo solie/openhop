@@ -1,5 +1,5 @@
 @echo off
-:: openhop 3.3.2 Windows installer (from the source code) - https://openhop.cfd
+:: openhop Windows installer (from the source code) - https://openhop.cfd
 setlocal
 set "SCRIPT_DIR=%~dp0"
 set "NOPAUSE=0"

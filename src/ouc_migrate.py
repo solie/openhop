@@ -22,11 +22,13 @@ from pathlib import Path
 
 from ouc_common import (
     DEST_DIR,
+    IS_MAC,
     OLD_DEST_DIR,
     OLD_MUTEX_GUARD,
     OLD_MUTEX_KEEPER,
     OLD_TASK_GUARD,
     OLD_TASK_KEEPER,
+    TASK_KEEPER,
     append_log,
     run_hidden,
 )
@@ -49,16 +51,17 @@ def _log(msg: str) -> None:
 
 
 def _mutex_held(name: str) -> bool:
-    kernel32 = ctypes.windll.kernel32
-    kernel32.OpenMutexW.restype = ctypes.c_void_p
-    handle = kernel32.OpenMutexW(0x00100000, False, f"Local\\{name}")
-    if handle:
-        kernel32.CloseHandle(ctypes.c_void_p(handle))
-        return True
-    return False
+    from ouc_common import is_mutex_held
+    return is_mutex_held(name)
 
 
 def _task_exists(name: str) -> bool:
+    if IS_MAC:
+        try:
+            import ouc_macos
+            return ouc_macos.service_running("keeper" if name == TASK_KEEPER else "guard")
+        except Exception:
+            return False
     try:
         return run_hidden(["schtasks", "/Query", "/TN", name], timeout=6.0).returncode == 0
     except Exception:

@@ -5,11 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>openhop menu</title>
 <!--
-  openhop tray menu. Shown in a frameless, transparent window of exactly 280 x 312 CSS px above the tray icon.
+  openhop tray menu. Shown in a frameless, transparent window of exactly 280 x 362 CSS px above the tray icon.
 
   Python -> page:  window.renderMenu({ status: 'ok'|'warn'|'busy'|'bad'|'unknown', title, sub, hops, last_hop })
                    (call before every show; the window is reused, so this also resets hover/focus)
-  Page -> Python:  pywebview.api.menu_action('open'|'hop'|'fix_all'|'quit'), pywebview.api.menu_close()
+  Page -> Python:  pywebview.api.menu_action('open'|'hop'|'fix_all'|'power'|'quit'), pywebview.api.menu_close()
                    optional pull on first load: pywebview.api.menu_state()
   Every call is guarded, so the page also works with no API (preview).
 -->
@@ -41,12 +41,13 @@
     --sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     --display: "Bahnschrift", "DIN Alternate", "Segoe UI", sans-serif;
     --i-open: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='4' width='18' height='16' rx='1.5'/><path d='M3 9h18'/></svg>");
-    --i-hop: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 20c1-8 6-12 10-12s6.5 3 7.5 7'/><path d='M21.5 9.5 20.5 15l-5.3-1.6'/><path d='M2 20h4'/></svg>");
+    --i-hop: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='5' cy='18' r='2'/><path d='M5 14v-3a6 6 0 0 1 12 0v4'/><path d='m14 12 3 3 3-3'/><path d='M14 19h6'/></svg>");
     --i-wrench: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z'/></svg>");
     --i-power: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 2v10'/><path d='M18.4 6.6a9 9 0 1 1-12.77.04'/></svg>");
+    --i-toggle: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='2' y='6' width='20' height='12' rx='6'/><circle cx='16' cy='12' r='2.6'/></svg>");
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { width: 280px; height: 312px; background: transparent; overflow: hidden; }
+  html, body { width: 280px; height: 362px; background: transparent; overflow: hidden; }
   body {
     font-family: var(--sans);
     font-size: 13px;
@@ -60,7 +61,7 @@
     --c: 12px;
     position: relative;
     width: 280px;
-    height: 312px;
+    height: 362px;
     display: flex;
     flex-direction: column;
     background:
@@ -186,6 +187,7 @@
   .item[data-action="hop"]     { --icon: var(--i-hop); }
   .item[data-action="fix_all"] { --icon: var(--i-wrench); }
   .item[data-action="quit"]    { --icon: var(--i-power); }
+  .item[data-action="power"]   { --icon: var(--i-toggle); }
   .item .lbl { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .item .hint { font-family: var(--display); font-size: 11.5px; font-weight: 500; letter-spacing: 0.3px; color: var(--dim); white-space: nowrap; }
   .item.sel {
@@ -216,6 +218,9 @@
     .item, .item::before { transition-duration: 1ms; }
     .head::before, .dot { animation: none !important; }
   }
+  .item[hidden] { display: none; }
+  .item:disabled { cursor: default; }
+  .item:disabled .lbl, .item:disabled .hint, .item:disabled::before { opacity: 0.38; }
   .divider { height: 1px; background: var(--line); margin: 4px 6px; flex-shrink: 0; }
 
   /* Opaque window version (see notify.html): the menu fills the window, Windows 11 rounds the corners. */
@@ -230,8 +235,8 @@
 </head>
 <body>
   <div class="menu" id="menu" data-status="unknown" role="menu" aria-label="openhop">
-    <svg class="frame" viewBox="0 0 280 312" preserveAspectRatio="none" aria-hidden="true">
-      <path d="M12 0.5 H279.5 V300 L268 311.5 H0.5 V12 Z" fill="none" stroke="rgba(236,233,222,0.16)" stroke-width="1" vector-effect="non-scaling-stroke"/>
+    <svg class="frame" viewBox="0 0 280 362" preserveAspectRatio="none" aria-hidden="true">
+      <path d="M12 0.5 H279.5 V350 L268 361.5 H0.5 V12 Z" fill="none" stroke="rgba(236,233,222,0.16)" stroke-width="1" vector-effect="non-scaling-stroke"/>
     </svg>
     <div class="head">
       <svg class="mark" viewBox="0 0 100 100" aria-hidden="true">
@@ -249,6 +254,7 @@
       <button class="item" role="menuitem" data-action="open"><span class="lbl" data-i18n="open"></span></button>
       <button class="item" role="menuitem" data-action="hop"><span class="lbl" data-i18n="hop"></span><span class="hint" data-i18n="hopHint"></span></button>
       <button class="item" role="menuitem" data-action="fix_all"><span class="lbl" data-i18n="fix"></span><span class="hint" id="fixHint"></span></button>
+      <button class="item power" role="menuitem" data-action="power"><span class="lbl" id="powerLbl" data-i18n="powerOff"></span></button>
       <div class="divider" role="separator"></div>
       <button class="item quit" role="menuitem" data-action="quit"><span class="lbl" data-i18n="quit"></span></button>
     </div>
@@ -264,6 +270,12 @@
       "fixNeeded": "Needed",
       "fixNone": "",
       "quit": "Quit openhop",
+      "powerOff": "Pause for 1 hour",
+      "powerOn": "Turn openhop on",
+      "status.off": "Off",
+      "title.off": "openhop is off",
+      "sub.off": "OpenCode uses your normal connection",
+      "sub.paused": "Paused · back at {time}",
       "status.ok": "OK",
       "status.warn": "Warning",
       "status.busy": "Busy",
@@ -287,6 +299,12 @@
       "fixNeeded": "Hace falta",
       "fixNone": "",
       "quit": "Salir de openhop",
+      "powerOff": "Pausar 1 hora",
+      "powerOn": "Encender openhop",
+      "status.off": "Apagado",
+      "title.off": "openhop está apagado",
+      "sub.off": "OpenCode usa tu conexión normal",
+      "sub.paused": "En pausa · vuelve a las {time}",
       "status.ok": "OK",
       "status.warn": "Aviso",
       "status.busy": "Trabajando",
@@ -323,7 +341,7 @@
     document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
   }
   applyStrings();
-  const items = () => Array.from(document.querySelectorAll(".item"));
+  const items = () => Array.from(document.querySelectorAll(".item:not([hidden]):not(:disabled)"));
   let sel = -1;
   let acting = false;
 
@@ -337,7 +355,7 @@
   function renderMenu(state) {
     const s = state || {};
     if (s.lang && STRINGS[s.lang] && s.lang !== LANG) { LANG = s.lang; applyStrings(); }
-    const status = ["ok", "warn", "busy", "bad"].includes(s.status) ? s.status : "unknown";
+    const status = ["ok", "warn", "busy", "bad", "off"].includes(s.status) ? s.status : "unknown";
     $("menu").dataset.status = status;
     $("stateWord").textContent = t("status." + status);
     $("mTitle").textContent = s.title || t("title." + status);
@@ -348,10 +366,21 @@
       const time = new Date(s.last_hop * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       sub += " · " + t("last", { time });
     }
-    $("mSub").textContent = sub;
+    const ownConnection = s.mode === "custom" || s.mode === "vpn";
+    $("mSub").textContent = ownConnection ? (s.sub || "") : sub;
+    const connection = document.querySelector('[data-action="hop"]');
+    connection.querySelector(".lbl").textContent = s.connection_action || t("hop");
+    connection.querySelector(".hint").textContent = ownConnection ? "" : t("hopHint");
+    const off = status === "off";
+    $("powerLbl").textContent = t(off ? "powerOn" : "powerOff");
+    if (off) $("mSub").textContent = s.off_until
+      ? t("sub.paused", { time: new Date(s.off_until * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) })
+      : t("sub.off");
+    // Off: nothing to fix and no IP to change. Greyed out (not hidden) so the menu keeps its shape.
+    ["hop", "fix_all"].forEach((a) => { document.querySelector(`[data-action="${a}"]`).disabled = off; });
     const urgent = status === "bad" || status === "warn";
     document.querySelector('[data-action="fix_all"]').classList.toggle("urgent", urgent);
-    $("fixHint").textContent = urgent ? t("fixNeeded") : t("fixNone");
+    $("fixHint").textContent = off ? "" : urgent ? t("fixNeeded") : t("fixNone");
     // fresh state for a reused window: nothing hovered, no pending close, replay the entrance
     acting = false;
     clearTimeout(leaveTimer);
@@ -378,9 +407,9 @@
     call("menu_action", action);
   }
 
-  items().forEach((it, k) => {
-    it.addEventListener("mouseenter", () => select(k, false));
-    it.addEventListener("click", () => act(it.dataset.action));
+  document.querySelectorAll(".item").forEach((it) => {
+    it.addEventListener("mouseenter", () => select(items().indexOf(it), false));
+    it.addEventListener("click", () => { if (!it.disabled) act(it.dataset.action); });
   });
   $("items").addEventListener("mouseleave", () => select(-1, false));
 

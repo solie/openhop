@@ -1,4 +1,4 @@
-# openhop 3.0.0 dependencies
+# openhop dependencies
 # Core GUI & WebView runtime
 pywebview>=5.0.0
 pythonnet>=3.0.0; sys_platform == "win32"

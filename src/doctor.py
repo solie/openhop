@@ -12,6 +12,7 @@ from pathlib import Path
 from ouc_common import (
     BIN_DIR,
     GUARD_STATE_FILE,
+    IS_MAC,
     MUTEX_GUARD,
     MUTEX_KEEPER,
     VERSION,
@@ -43,17 +44,18 @@ def _bad(msg: str) -> None:
 
 
 def _is_mutex_held(name: str) -> bool:
-    kernel32 = ctypes.windll.kernel32
-    kernel32.OpenMutexW.restype = ctypes.c_void_p
-    SYNCHRONIZE = 0x00100000
-    handle = kernel32.OpenMutexW(SYNCHRONIZE, False, f"Local\\{name}")
-    if handle:
-        kernel32.CloseHandle(ctypes.c_void_p(handle))
-        return True
-    return False
+    from ouc_common import is_mutex_held
+    return is_mutex_held(name)
 
 
 def _task_exists(task_name: str) -> bool:
+    if IS_MAC:
+        try:
+            import ouc_macos
+            kind = "keeper" if task_name == TASK_KEEPER else "guard" if task_name == TASK_GUARD else ""
+            return bool(kind) and ouc_macos.service_running(kind)
+        except Exception:
+            return False
     try:
         res = run_hidden(["schtasks", "/Query", "/TN", task_name], timeout=6.0)
         return res.returncode == 0
@@ -111,6 +113,19 @@ def main() -> int:
                 _bad("Tor daemon not running — click 'Start Portable Tor' in app")
         except Exception as exc:
             _bad(f"Tor check error: {exc}")
+
+    elif mode == "vpn":
+        try:
+            from proxy_chain import get_egress_config
+            from vpn_detect import get_vpn, vpn_bind_address, vpn_exit_ip
+            vid = str(get_egress_config().get("vpn_id") or "")
+            name = (get_vpn(vid) or {}).get("name", vid or "?")
+            if vpn_bind_address(vid, max_age=0):
+                _ok(f"VPN app: {name} connected (exit IP {vpn_exit_ip(vid) or '?'})")
+            else:
+                _bad(f"VPN app: {name} is not connected — connect it in its app")
+        except Exception as exc:
+            _bad(f"VPN check error: {exc}")
 
     elif mode == "custom":
         try:
@@ -176,6 +191,13 @@ def main() -> int:
             hops = data.get("hops", 0)
             bl_count = len([x for x in data.get("blacklist", []) if x])
             print(f"       rotations so far: {hops} · blacklisted /64s: {bl_count}")
+            import time
+            if float(data.get("backoff_until", 0) or 0) > time.time():
+                try:
+                    from zen_guard import used_up_line
+                    _warn(f"auto-rotation is paused for a few minutes: {used_up_line()}")
+                except Exception:
+                    _warn("auto-rotation is paused for a few minutes: every address tried today is used up")
         except Exception as exc:
             print(f"       guard state unreadable: {exc}")
 

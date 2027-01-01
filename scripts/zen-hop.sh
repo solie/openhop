@@ -7,6 +7,8 @@
 # installed the whole time (keeper owns it but doesn't remove it on stop),
 # so there is no leak window. keeper resumes on exit no matter what.
 set -u
+# macOS ships no coreutils `timeout`: drop the wrapper, curl -m stays the real limit.
+command -v timeout >/dev/null 2>&1 || timeout(){ shift; "$@"; }
 
 # warp binary: env → PATH → common fallbacks. probe with/without --accept-tos
 # (shimmed boxes pass it twice = dead CLI).
@@ -62,9 +64,9 @@ MODE="${OUC_WARP_MODE:-proxy}"
 # the address OpenCode really leaves with
 cur_v6(){
   if [ "$MODE" = "warp" ]; then
-    curl -s -m 8 https://api64.ipify.org 2>/dev/null
+    timeout 10 curl -s -m 8 https://api64.ipify.org 2>/dev/null
   else
-    curl -x socks5h://127.0.0.1:40000 -s -m 8 https://api64.ipify.org 2>/dev/null
+    timeout 10 curl -x socks5h://127.0.0.1:40000 -s -m 8 https://api64.ipify.org 2>/dev/null
   fi
 }
 

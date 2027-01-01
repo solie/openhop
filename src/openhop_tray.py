@@ -12,20 +12,42 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable
 
 from ouc_common import DEST_DIR, L, LANGUAGES, append_log, forget_language, ui_lang
 
 # Own user32 instance so argtypes set elsewhere (e.g. GetWindowRect in openhop_app) can't break our calls.
-IS_MAC = sys.platform == "darwin"
 _U32 = ctypes.WinDLL("user32") if sys.platform == "win32" else None
 
 SETTINGS_FILE = DEST_DIR / "app_settings.json"
 TRAY_LOG = DEST_DIR / "logs" / "tray.log"
+IS_MAC = sys.platform == "darwin"
+
+
+def _quiet_closed_window_errors() -> None:
+    """pywebview logs a full traceback when a script is sent to a window that just closed (a notice card that
+    timed out, the tray menu after it hid). That's expected, not a fault: keep it out of the console."""
+    import logging
+
+    class _DropDisposed(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            text = record.getMessage()
+            if record.exc_info and record.exc_info[1] is not None:
+                text += " " + type(record.exc_info[1]).__name__ + " " + str(record.exc_info[1])
+            return "ObjectDisposed" not in text and "objeto desechado" not in text
+
+    logger = logging.getLogger("pywebview")
+    if not any(isinstance(f, _DropDisposed) for f in logger.filters):
+        logger.addFilter(_DropDisposed())
+
+
+_quiet_closed_window_errors()
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "openhop"
 
@@ -36,13 +58,20 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "notify_hops": True,
     "notify_updates": True,
     "desktop_brand": True,          # openhop.cfd wordmark on OpenCode Desktop's start screen
+    "opencode_plugin": True,        # openhop's bar inside OpenCode 2.6+, and chats that wait for a new IP by themselves
+    "opencode_extras": True,        # voice typing button + website/:icon: project icons inside OpenCode Desktop
     "hide_limit_banner": True,      # hide OpenCode Desktop's "Free limit reached" card (it replaces the chat box)
     "auto_update": True,            # download new versions from openhop.cfd and install them on restart
     "auto_tor": True,               # Zen Guard switches to Tor by itself when WARP's addresses are used up
                                     # (read directly by zen_guard.py; back to WARP after the daily reset)
+    "new_chat_on_limit": True,      # a chat at the free limit continues in a new chat (read by zen_guard.py)
+    "turbo": True,                  # openhop Turbo: share/skip exits already used up today (read by turbo.py)
+    "share_usage": True,            # kept so old settings files load; usage_stats.enabled() is hard-off in this build
     "tray_tip_shown": False,        # one-time "still running in the tray" tip
     "autostart_configured": False,  # first-run default applied
     "language": "auto",             # auto (Spanish if Windows is in Spanish) | en | es
+    "window_rect": [],              # last normal (not maximized) window bounds, physical px: [l, t, r, b]
+    "window_maximized": False,      # the window was maximized when last moved, resized or closed
 }
 
 POLL_SECONDS = 15.0
@@ -50,13 +79,23 @@ INCIDENT_POLL_SECONDS = 5.0         # faster while openhop is fixing the free li
 PROBLEM_REPEAT_SECONDS = 600.0      # same problem notified at most every 10 min
 HOP_REPEAT_SECONDS = 45.0
 
-_DOT = {"ok": (46, 204, 113), "warn": (242, 179, 24), "busy": (242, 179, 24), "bad": (231, 76, 60)}
+_DOT = {"ok": (46, 204, 113), "warn": (242, 179, 24), "busy": (242, 179, 24), "bad": (231, 76, 60),
+        "off": (128, 128, 128)}
+
+
+def _off_until() -> float:
+    try:
+        from ouc_common import openhop_off_until
+        return openhop_off_until()
+    except Exception:
+        return 0.0
 
 
 def _tooltip(status: str) -> str:
     return {"ok": L("openhop: everything is working", "openhop: todo funciona"),
             "warn": L("openhop: working, with a warning", "openhop: funciona, con un aviso"),
-            "bad": L("openhop: needs attention", "openhop: necesita atención")}.get(status, "openhop")
+            "bad": L("openhop: needs attention", "openhop: necesita atención"),
+            "off": L("openhop: off", "openhop: apagado")}.get(status, "openhop")
 
 
 # ---------------------------------------------------------------- settings
@@ -174,6 +213,7 @@ class Tray:
         self._bad_streak = 0
         self._last_hops: int | None = None
         self._inc_seen: tuple[int, str] = (0, "none")  # (incident id, phase) already notified
+        self._custom_retry_seen: tuple[int, str] = (0, "")
         self.notices = NoticePopups(self)
         self.menu = TrayMenu(self)
 
@@ -186,8 +226,11 @@ class Tray:
                 if self.icon_path.is_file() else Image.new("RGBA", (64, 64), (242, 179, 24, 255))
             menu = pystray.Menu(
                 pystray.MenuItem(lambda _i: L("Open openhop", "Abrir openhop"), lambda: self.on_open(), default=True),
-                pystray.MenuItem(lambda _i: L("Get a new IP", "Conseguir una IP nueva"), lambda: self._run_bg(self._hop)),
+                pystray.MenuItem(lambda _i: self._connection_action_label(self._egress_mode()), lambda: self._run_bg(self._hop)),
                 pystray.MenuItem(lambda _i: L("Fix everything", "Arreglarlo todo"), lambda: self._run_bg(self._fix_all)),
+                pystray.MenuItem(lambda _i: (L("Turn openhop on", "Encender openhop") if self.status == "off"
+                                             else L("Pause for 1 hour", "Pausar 1 hora")),
+                                 lambda: self._run_bg(self._power)),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem(lambda _i: L("Quit openhop", "Salir de openhop"), lambda: self.on_quit()),
             )
@@ -211,20 +254,56 @@ class Tray:
             self._run_bg(self._hop)
         elif action in ("fix", "fix_all"):
             self._run_bg(self._fix_all)
+        elif action == "power":
+            self._run_bg(self._power)
         elif action == "quit":
             self.on_quit()
 
     def menu_state(self) -> dict:
         state = {}
         try:
+            from ouc_common import is_openhop_off
             state = self.api.get_state_cached(max_age=60.0)
+            if bool(state.get("off")) != is_openhop_off():   # turned on or off since then: that state is wrong
+                state = self.api.get_state_cached(max_age=0)
         except Exception:
             pass
         health = state.get("health") or {}
         stats = state.get("stats") or {}
-        return {"status": health.get("status", self.status), "title": health.get("title", ""),
+        mode = (state.get("egress") or {}).get("mode", "warp")
+        try:
+            from ouc_common import is_openhop_off
+            off = is_openhop_off()   # read live: the cached state can be up to a minute old
+        except Exception:
+            off = bool(state.get("off"))
+        return {"status": "off" if off else health.get("status", self.status), "title": health.get("title", ""),
                 "sub": health.get("sub", ""), "hops": int(stats.get("hops", 0) or 0),
-                "last_hop": int(stats.get("last_hop", 0) or 0), "lang": ui_lang()}
+                "last_hop": int(stats.get("last_hop", 0) or 0), "lang": ui_lang(), "off": off,
+                "mode": mode, "connection_action": self._connection_action_label(mode),
+                "off_until": _off_until() if off else 0}
+
+    @staticmethod
+    def _connection_action_label(mode: str) -> str:
+        if mode == "custom":
+            return L("Reconnect proxy", "Reconectar proxy")
+        if mode == "vpn":
+            return L("Manage VPN", "Configurar VPN")
+        return L("Get a new IP", "Conseguir una IP nueva")
+
+    def _power(self) -> None:
+        """The master switch from the tray menu."""
+        try:
+            from ouc_common import is_openhop_off
+            off = is_openhop_off()
+            res = self.api.set_openhop_on(off, until=0 if off else time.time() + 3600)  # on: a 1-hour pause
+            ok = bool(res.get("ok"))
+            self.notify("info" if ok else "problem",
+                        L("openhop is paused", "openhop está en pausa") if res.get("off") else
+                        L("openhop is on", "openhop está encendido") if ok else L("Couldn't do it", "No se pudo hacer"),
+                        _one_line(res.get("message", "")), force=True)
+            self.api.get_state_cached(max_age=0)
+        except Exception as exc:
+            append_log(TRAY_LOG, f"power switch failed: {exc}")
 
     @property
     def alive(self) -> bool:
@@ -272,16 +351,30 @@ class Tray:
         threading.Thread(target=fn, daemon=True).start()
 
     def _hop(self) -> None:
-        self.notify("info", L("Getting a new IP…", "Consiguiendo una IP nueva…"),
-                    L("This takes a few seconds.", "Tarda unos segundos."), force=True)
+        from proxy_chain import get_egress_config
+        cfg = get_egress_config()
+        if cfg.get("mode") == "vpn" and cfg.get("vpn_id") == "wireguard":
+            self.api.fix_issue("wg_manage")
+            return
+        custom = cfg.get("mode") == "custom"
+        vpn = cfg.get("mode") == "vpn"
+        if not vpn:
+            title = (L("Reconnecting proxy…", "Reconectando el proxy…") if custom else
+                     L("Getting a new IP…", "Consiguiendo una IP nueva…"))
+            self.notify("info", title, L("This takes a few seconds.", "Tarda unos segundos."), force=True)
         try:
             res = self.api.hop_now()
         except Exception as exc:
-            res = {"ok": False, "message": str(exc)}
+            append_log(TRAY_LOG, f"connection action failed: {exc}")
+            res = {"ok": False}
         ok = bool(res.get("ok"))
-        self.notify("hop" if ok else "problem",
-                    L("Got a new IP", "IP nueva lista") if ok else L("Couldn't get a new IP", "No se pudo conseguir una IP nueva"),
-                    _one_line(res.get("message", "")), force=True)
+        if custom:
+            title = L("Proxy reconnect requested", "Reconexión del proxy solicitada") if ok else L("Proxy reconnect failed", "Falló la reconexión del proxy")
+        elif vpn:
+            title = L("Your VPN", "Tu VPN")
+        else:
+            title = L("Got a new IP", "IP nueva lista") if ok else L("Couldn't get a new IP", "No se pudo conseguir una IP nueva")
+        self.notify("hop" if ok else "problem", title, _one_line(res.get("message", "")), force=True)
         self._last_hops = None  # don't double-notify this hop from the watcher
 
     def _fix_all(self) -> None:
@@ -300,6 +393,15 @@ class Tray:
         time.sleep(4.0)
         while not self._stop.is_set():
             try:
+                res = self.api.resume_if_pause_over()
+                if res is not None:
+                    self.notify("info" if res.get("ok") else "problem",
+                                L("openhop is back on", "openhop vuelve a estar encendido") if res.get("ok")
+                                else L("Couldn't turn openhop back on", "No se pudo volver a encender openhop"),
+                                _one_line(res.get("message", "")), force=True)
+            except Exception as exc:
+                append_log(TRAY_LOG, f"pause check failed: {exc}")
+            try:
                 self._tick()
             except Exception as exc:
                 append_log(TRAY_LOG, f"watch error: {exc}")
@@ -313,7 +415,7 @@ class Tray:
         status = health.get("status", "unknown")
         inc = health.get("incident") or {}
         tip = health.get("title", "")
-        if inc.get("phase") == "fixing":
+        if inc.get("phase") == "fixing" and inc.get("mode") != "custom":
             tip = f"{tip} " + L("(address {n} of up to {m})", "(dirección {n} de {m} como mucho)").format(
                 n=inc.get('attempt', 1), m=inc.get('max', 15))
         self.set_status(status, tip)
@@ -329,12 +431,53 @@ class Tray:
                         action_label=first.get("fix_label") or L("Open", "Abrir"), action=first.get("fix") or "open",
                         key="problem:" + first.get("title", ""))
 
+        # OpenCode Desktop never closed, so openhop's changes to it are still waiting: say it once per run, with a
+        # button, because someone who never opens openhop would never see the health panel's row.
+        restart = next((i for i in health.get("issues", []) if i.get("fix") == "restart_opencode"), None)
+        if restart and settings["notify_problems"] and "restart_opencode" not in self._last_notified:
+            self.notify("info", restart.get("title", ""), _one_line(restart.get("detail", "")),
+                        action_label=restart.get("fix_label", ""), action="restart_opencode",
+                        key="restart_opencode", force=True)
+
+        continue_issue = next((i for i in health.get("issues", []) if i.get("code") == "continue_failed"), None)
+        inc_id = int((health.get("incident") or {}).get("id", 0) or 0)
+        key = f"continue-failed:{inc_id}"
+        if continue_issue and settings["notify_hops"] and key not in self._last_notified:
+            self.notify("problem", continue_issue["title"], _one_line(continue_issue["detail"]),
+                        key=key, force=True)
+
         # The free limit: one notice when openhop starts fixing it, one if it has to wait, one when it's fixed.
         # Not one per new IP (several in a row can already be used up, and "you can keep going" was a lie then).
-        self._incident_notices(health.get("incident") or {}, settings["notify_hops"])
+        self._incident_notices(health.get("incident") or {}, settings["notify_hops"], show_done=not continue_issue)
+        route_limit = health.get("route_limit")
+        if route_limit and settings["notify_problems"] and status != "bad":
+            self.notify("problem", route_limit["title"], _one_line(route_limit["detail"]),
+                        action_label=route_limit["fix_label"], action=route_limit["fix"],
+                        key=f"route-limit:{inc.get('mode')}")
         self._auto_tor_notice(state.get("egress") or {}, settings["notify_hops"])
+        self._chat_move_notices(((state.get("services") or {}).get("chat_moves")) or [], settings["notify_hops"])
         self._last_hops = int((state.get("stats") or {}).get("hops", 0) or 0)
 
+    def _chat_move_notices(self, moves: list, enabled: bool) -> None:
+        """One popup per chat openhop moved to a new chat: the user is still looking at the old one."""
+        if not enabled:
+            return
+        for mv in moves[:3]:
+            new = str(mv.get("new") or "")
+            if not new or time.time() - float(mv.get("at", 0) or 0) > 10 * 60:
+                continue
+            key = f"chatmove:{new}"
+            if key in self._last_notified:
+                continue
+            title = str(mv.get("title") or L("the new chat", "el chat nuevo"))
+            self.notify("hop", L("Your chat continues in a new one", "Tu chat sigue en uno nuevo"),
+                        L(f"OpenCode now limits each chat, so openhop carried the work on in \u201c{title}\u201d. "
+                          f"Open it from OpenCode's chat list.",
+                          f"OpenCode ahora limita cada chat, así que openhop siguió el trabajo en \u201c{title}\u201d. "
+                          f"Ábrelo desde la lista de chats de OpenCode."),
+                        key=key, force=True)
+
+    _stopped_until = 0   # "Stop and tell me when it's back": until when, 0 = not stopped
     AUTO_TOR_NOTICE_WINDOW = 15 * 60   # after an app restart, don't announce a switch from hours ago
 
     def _auto_tor_notice(self, egress: dict, enabled: bool) -> None:
@@ -354,19 +497,53 @@ class Tray:
                       f"Vuelve a WARP después de las {back}."),
                     key=key, force=True)
 
-    def _incident_notices(self, inc: dict, enabled: bool) -> None:
+    def _incident_notices(self, inc: dict, enabled: bool, show_done: bool = True) -> None:
         iid, phase = int(inc.get("id", 0) or 0), str(inc.get("phase", "none"))
+        stopped, self._stopped_until = self._stopped_until, int(inc.get("stopped", 0) or 0)
+        if stopped and not self._stopped_until and time.time() >= stopped - 5:   # they asked to be told
+            self.notify("info", L("Free messages are back", "Vuelve a haber mensajes gratis"),
+                        L("You can go on in OpenCode.", "Ya puedes seguir en OpenCode."),
+                        key=f"back:{stopped}", force=True)
+            self._inc_seen = (iid, phase)
+            return
+        if self._stopped_until:   # the user stopped it: nothing to announce
+            self._inc_seen = (iid, phase)
+            return
         seen_id, seen_phase = self._inc_seen
         self._inc_seen = (iid, phase)
+        if inc.get("mode") == "custom":
+            retry = inc.get("reconnect") or {}
+            attempt = (int(retry.get("at", 0) or 0), str(retry.get("status") or ""))
+            old_attempt, self._custom_retry_seen = self._custom_retry_seen, attempt
+            if not enabled:
+                return
+            if phase == "paused" and (iid, phase) != (seen_id, seen_phase):
+                self.notify("problem", L("OpenCode still limits requests through your proxy",
+                                         "OpenCode sigue limitando las peticiones por tu proxy"),
+                            L("Automatic reconnect is paused.", "La reconexión automática está en pausa."),
+                            action_label=L("Reconnect proxy", "Reconectar proxy"), action="hop",
+                            key="custom:paused", force=True)
+            elif attempt != old_attempt and attempt[0]:
+                messages = {
+                    "chat_retry": ("hop", L("Retrying your chat through your proxy", "Reintentando tu chat por tu proxy"),
+                                   L("Check OpenCode for a reply.", "Mira si OpenCode ha respondido.")),
+                    "ready": ("hop", L("Proxy reconnect requested", "Reconexión del proxy solicitada"),
+                              L("Retry in your OpenCode chat.", "Vuelve a intentarlo en tu chat de OpenCode.")),
+                    "failed": ("problem", L("Proxy reconnect failed", "Falló la reconexión del proxy"),
+                               L("Check your connection settings in openhop.", "Comprueba los ajustes de conexión en openhop.")),
+                    "resume_failed": ("problem", L("OpenCode couldn't retry the chat", "OpenCode no pudo reintentar el chat"),
+                                      L("Retry from the chat in OpenCode.", "Reintenta desde el chat de OpenCode.")),
+                }
+                if attempt[1] in messages:
+                    self.notify(*messages[attempt[1]], key=f"custom:{attempt[1]}")
+            return
         if not enabled or not iid or (iid, phase) == (seen_id, seen_phase):
             return
         new = iid != seen_id
         if phase in ("fixing", "checking") and new:
-            self.notify("hop", L("openhop is fixing the free limit", "openhop está arreglando el límite gratis"),
-                        L("OpenCode used up this IP's free messages. openhop is getting a new one and will "
-                          "continue the chat for you. No need to do anything.",
-                          "OpenCode ha gastado los mensajes gratis de esta IP. openhop está consiguiendo otra y "
-                          "seguirá el chat por ti. No tienes que hacer nada."), key=f"inc{iid}:start", force=True)
+            self.notify("hop", L("Changing the connection…", "Cambiando la conexión…"),
+                        L("Check your chat in OpenCode once the connection is back.",
+                          "Comprueba tu chat en OpenCode cuando vuelva la conexión."), key=f"inc{iid}:start", force=True)
         elif phase == "paused" and (new or seen_phase != "paused"):
             at = time.strftime("%H:%M", time.localtime(float(inc.get("retry_at", 0) or time.time())))
             tor = self._egress_mode() in ("warp", "clean")
@@ -378,13 +555,10 @@ class Tray:
                         action_label=L("Try Tor", "Probar Tor") if tor else L("Try now", "Probar ya"),
                         action="use_tor" if tor else "kick_guard",
                         key=f"inc{iid}:paused", force=True)
-        elif phase == "done" and not new and seen_phase in ("fixing", "checking", "paused"):
-            n = int(inc.get("tried", 0) or 0) + 1
-            took = int(float(inc.get("took", 0) or 0))
-            when = f"{took // 60} min" if took >= 90 else f"{max(took, 1)} s"
-            self.notify("hop", L("Fixed: the chat continued by itself", "Arreglado: el chat siguió solo"),
-                        L(f"It took {when} and {n} new IP{'s' if n != 1 else ''}. You can keep using OpenCode.",
-                          f"Ha tardado {when} y {n} IP{'s nuevas' if n != 1 else ' nueva'}. Puedes seguir usando OpenCode."),
+        elif phase == "done" and not new and seen_phase in ("fixing", "checking", "paused") and show_done:
+            self.notify("hop", L("Check your chat", "Comprueba tu chat"),
+                        L("The connection changed. Check your chat in OpenCode for a reply.",
+                          "La conexión ha cambiado. Mira en OpenCode si tu chat ha recibido una respuesta."),
                         key=f"inc{iid}:done", force=True)
 
     def _egress_mode(self) -> str:
@@ -422,6 +596,9 @@ class Tray:
                 append_log(TRAY_LOG, f"show update failed: {exc}")
                 self.on_open()
             return
+        if action == "night_cancel":
+            self.api.set_night(False)
+            return
         if action == "update":
             try:
                 res = self.api.apply_update()
@@ -456,7 +633,8 @@ class _NoticeApi:
     def notice_action(self, _id: Any = None) -> None:
         self._popups._on_action(self._nid)
 
-    def notice_close(self) -> None:
+    def notice_close(self, _id: Any = None) -> None:
+        # The page passes its id. (This took no argument before, so the call failed and only the timer closed it.)
         self._popups._close(self._nid)
 
     def notice_body(self, _id: Any = None) -> None:
@@ -465,15 +643,30 @@ class _NoticeApi:
 
 
 class NoticePopups:
-    """Branded notification cards (bottom-right). Shown without taking focus or a taskbar button."""
+    """Branded notification cards (bottom-right). Shown without taking focus or a taskbar button.
 
-    WIDTH, HEIGHT, MARGIN, LIFETIME = 360, 96, 16, 7.0
+    Each card is its own small pywebview window titled "openhop notice <n>". Closing them never depends on the
+    page, on pywebview's destroy() (it waits for the GUI thread) or on our own bookkeeping being right: the
+    sweeper looks at the windows that really exist in this process and hides + closes (WM_CLOSE, posted, never
+    waited for) every card that isn't the live one or is past its time. Two earlier bugs left an empty dark card
+    on screen forever: a lock taken twice (3.8.0) and a destroy() that never reached the window. A card can't
+    outlive LIFETIME + GRACE now, whatever goes wrong.
+    """
+
+    WIDTH, HEIGHT, MARGIN, LIFETIME = 360, 96, 16, 8.0
+    GRACE = 1.5                 # after the countdown (the page closes itself at LIFETIME), the sweeper does it
+    TITLE = "openhop notice "   # + number; how the sweeper recognises our cards
+    SWEEP_EVERY = 0.5
 
     def __init__(self, tray: Tray):
         self.tray = tray
         self._seq = 0
-        self._open: dict[int, tuple[Any, str]] = {}
-        self._lock = threading.Lock()
+        # nid -> {"action", "body_action", "until"}; only the newest card is ever here
+        self._open: dict[int, dict[str, Any]] = {}
+        self._creating: set[int] = set()
+        self._lock = threading.Lock()   # guards the three fields above; nothing slow ever runs while holding it
+        self._sweeper: threading.Thread | None = None
+        self._closed_at: dict[int, float] = {}  # hwnd -> when WM_CLOSE was last posted (under _lock)
 
     @staticmethod
     def html_path() -> Path | None:
@@ -482,42 +675,57 @@ class NoticePopups:
     def show(self, kind: str, title: str, body: str, action_label: str, action: str,
              body_action: str = "open") -> bool:
         path = self.html_path()
-        if path is None:
+        if path is None or _U32 is None:
             return False
         try:
             import webview
             if not webview.windows:  # GUI loop not running yet
                 return False
             with self._lock:
-                for nid in list(self._open):
-                    self._close(nid)
                 self._seq += 1
                 nid = self._seq
+                self._open.clear()          # the new card replaces the old one; the sweeper closes it
+                self._creating.add(nid)
+            self._sweep()
             left, top, right, bottom = _work_area()
             scale = _dpi_scale()
             w, h = int(self.WIDTH * scale), int(self.HEIGHT * scale)
             x, y = right - w - int(self.MARGIN * scale), bottom - h - int(self.MARGIN * scale)
-            title_tag = f"openhop notice {nid}"
-            win = webview.create_window(
-                title_tag, html=path.read_text(encoding="utf-8"), js_api=_NoticeApi(self, nid),
-                width=self.WIDTH, height=self.HEIGHT, x=int(x / scale), y=int(y / scale),
-                frameless=True, easy_drag=False, resizable=False, on_top=True, focus=False,
-                shadow=False, transparent=False, background_color="#1f2125",
-            )
+            title_tag = f"{self.TITLE}{nid}"
             payload = json.dumps({"kind": kind, "title": title, "body": body, "action_label": action_label,
-                                  "lang": ui_lang()})
+                                  "lang": ui_lang(), "id": nid, "timeout": int(self.LIFETIME * 1000)})
+            try:
+                win = webview.create_window(
+                    title_tag, html=path.read_text(encoding="utf-8"), js_api=_NoticeApi(self, nid),
+                    width=self.WIDTH, height=self.HEIGHT, x=int(x / scale), y=int(y / scale),
+                    frameless=True, easy_drag=False, resizable=False, on_top=True, focus=False,
+                    shadow=False, transparent=False, background_color="#1f2125",
+                )
 
-            def _shown() -> None:
-                _make_noactivate_toolwindow(title_tag, (x, y, w, h))
-                try:
-                    win.evaluate_js(f"window.showNotice && window.showNotice({payload})")
-                except Exception:
-                    pass
+                def _live() -> bool:
+                    with self._lock:
+                        return nid == self._seq and (nid in self._open or nid in self._creating)
 
-            win.events.loaded += _shown
-            with self._lock:
-                self._open[nid] = (win, action, body_action or "open")
-            threading.Timer(self.LIFETIME, lambda: self._close(nid)).start()
+                def _shown() -> None:
+                    if not _live():  # replaced or timed out before its page loaded: the sweeper closes it
+                        return
+                    _make_noactivate_toolwindow(title_tag, (x, y, w, h))
+                    if not _live():  # replaced while we were placing it: don't leave it shown
+                        self._sweep()
+                        return
+                    with suppress(Exception):
+                        win.evaluate_js(f"window.showNotice && window.showNotice({payload})")
+
+                win.events.loaded += _shown
+                with self._lock:
+                    if nid == self._seq:  # a newer card may have started meanwhile: then this one just goes
+                        self._open[nid] = {"action": action, "body_action": body_action or "open",
+                                           "until": time.monotonic() + self.LIFETIME + self.GRACE}
+            finally:
+                with self._lock:
+                    self._creating.discard(nid)
+                self._sweep()   # a card that lost the race (or an older one) goes right now
+                self._start_sweeper()
             return True
         except Exception as exc:
             append_log(TRAY_LOG, f"custom notice failed, using native: {exc}")
@@ -525,19 +733,66 @@ class NoticePopups:
 
     def _close(self, nid: int) -> None:
         with self._lock:
-            item = self._open.pop(nid, None)
-        if item:
-            try:
-                item[0].destroy()
-            except Exception:
-                pass
+            self._open.pop(nid, None)
+        self._sweep()
 
     def _on_action(self, nid: int, body: bool = False) -> None:
         with self._lock:
             item = self._open.get(nid)
-        action = (item[2] if body else item[1]) if item else ""
+        action = (item["body_action"] if body else item["action"]) if item else ""
         self._close(nid)
         threading.Thread(target=self.tray.handle_action, args=(action,), daemon=True).start()
+
+    # -- the sweeper: the only place that closes card windows
+    def _sweep(self) -> int:
+        """Hide and close every card window of this process that shouldn't be on screen. Returns how many
+        card windows still exist (live ones included). Win32 only, never blocks on the GUI thread."""
+        now = time.monotonic()
+        with self._lock:
+            for nid in [n for n, item in self._open.items() if item["until"] <= now]:
+                del self._open[nid]
+            keep = {n for n in (set(self._open) | self._creating) if n == self._seq}  # only the newest card
+        cards = _own_windows(self.TITLE)
+        doomed = []
+        for hwnd, title in cards:
+            try:
+                nid = int(title[len(self.TITLE):])
+            except ValueError:
+                continue
+            if nid not in keep:
+                doomed.append(hwnd)
+        with self._lock:  # several threads sweep; the bookkeeping is shared
+            alive = {hwnd for hwnd, _ in cards}
+            for hwnd in [h for h in self._closed_at if h not in alive]:
+                del self._closed_at[hwnd]
+            to_close = [h for h in doomed if now - self._closed_at.get(h, -10.0) >= 2.0]  # re-ask every 2 s
+            for hwnd in to_close:
+                self._closed_at[hwnd] = now
+        for hwnd in doomed:
+            _hide_window_async(hwnd)
+        for hwnd in to_close:
+            _U32.PostMessageW(ctypes.c_void_p(hwnd), 0x0010, 0, 0)  # WM_CLOSE (posted, never waited for)
+        return len(cards)
+
+    def _start_sweeper(self) -> None:
+        with self._lock:
+            if self._sweeper is not None and self._sweeper.is_alive():
+                return
+            self._sweeper = threading.Thread(target=self._sweep_loop, name="openhop-notice-sweeper", daemon=True)
+            self._sweeper.start()
+
+    def _sweep_loop(self) -> None:
+        while True:
+            time.sleep(self.SWEEP_EVERY)
+            try:
+                left = self._sweep()
+            except Exception as exc:
+                append_log(TRAY_LOG, f"notice sweeper: {exc}")
+                left = 1
+            with self._lock:
+                if not left and not self._open and not self._creating:
+                    self._sweeper = None
+                    return
 
 
 # ---------------------------------------------------------------- Win32 helpers
@@ -560,6 +815,34 @@ def _dpi_scale() -> float:
         return _U32.GetDpiForSystem() / 96.0
     except Exception:
         return 1.0
+
+
+def _own_windows(prefix: str) -> list[tuple[int, str]]:
+    """Top-level windows of this process whose title starts with prefix. Uses InternalGetWindowText, which
+    reads the title directly (GetWindowText would send WM_GETTEXT and wait for a busy GUI thread)."""
+    from ctypes import wintypes
+    pid = os.getpid()
+    found: list[tuple[int, str]] = []
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _each(hwnd, _param):
+        owner = wintypes.DWORD()
+        _U32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid:
+            buf = ctypes.create_unicode_buffer(96)
+            _U32.InternalGetWindowText(hwnd, buf, 96)
+            if buf.value.startswith(prefix):
+                found.append((int(hwnd), buf.value))
+        return True
+
+    _U32.EnumWindows(proc(_each), 0)
+    return found
+
+
+def _hide_window_async(hwnd: int) -> None:
+    """Hide without waiting for the window's thread (SWP_ASYNCWINDOWPOS) and without activating anything."""
+    # SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS
+    _U32.SetWindowPos(ctypes.c_void_p(hwnd), None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0080 | 0x4000)
 
 
 def _make_noactivate_toolwindow(title: str, rect: tuple[int, int, int, int] | None = None) -> None:
@@ -613,7 +896,7 @@ class _MenuApi:
 class TrayMenu:
     """Our own right-click menu: a small frameless window next to the tray icon, closed on blur."""
 
-    WIDTH, HEIGHT = 280, 312  # CSS px (the page should fit this box)
+    WIDTH, HEIGHT = 280, 362  # CSS px (the page should fit this box)
     TITLE = "openhop menu"
 
     def __init__(self, tray: Tray):

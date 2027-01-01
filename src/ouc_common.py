@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Iterator
 
 APP_NAME = "openhop"
-VERSION = "3.6.0"
+VERSION = "4.1.4"
 BRAND = "openhop"
 # Before 3.0 the app was called "Opencode Unlimited". These names are only used to migrate old installs
 # and to recognise (and clean up) what an old version left behind.
@@ -43,10 +43,49 @@ KEEPER_DIR = DEST_DIR / "keeper"
 LANE_DIR = DEST_DIR / "lane"
 
 PAUSE_FILE = DEST_DIR / "keeper.pause"
+# The master switch: present = the user turned openhop off (OpenCode uses its normal connection).
+OFF_FILE = LANE_DIR / "openhop_off.json"
+
+
+def is_openhop_off() -> bool:
+    return OFF_FILE.is_file()
+
+
+def openhop_off_until() -> float:
+    """When a pause ends (epoch seconds); 0 = off until the user turns it on, or not off at all."""
+    try:
+        return float(json.loads(OFF_FILE.read_text(encoding="utf-8")).get("until") or 0)
+    except Exception:
+        return 0.0
 GUARD_STATE_FILE = GUARD_DIR / "state.json"
 GUARD_LOG_FILE = GUARD_DIR / "guard.log"
 KEEPER_LOG_FILE = KEEPER_DIR / "keeper.log"
 OPENCODE_LOG_FILE = Path.home() / ".local" / "share" / "opencode" / "log" / "opencode.log"
+OPENCODE_DATA_DIR = Path.home() / ".local" / "share" / "opencode"
+
+
+def opencode_db_path() -> Path:
+    """OpenCode's chat database: the most recently used opencode*.db in its data folder.
+
+    Usually 'opencode.db', but some OpenCode builds keep a database per release channel
+    ('opencode-<channel>.db'). Picking the one written last means openhop reads the chats the user is
+    really using. Falls back to 'opencode.db' (which may not exist) so callers can keep their is_file() check.
+    """
+    default = OPENCODE_DATA_DIR / "opencode.db"
+    best, best_t = default, -1.0
+    try:
+        for db in OPENCODE_DATA_DIR.glob("opencode*.db"):
+            if not db.is_file():
+                continue
+            t = db.stat().st_mtime
+            wal = db.with_name(db.name + "-wal")
+            if wal.is_file():
+                t = max(t, wal.stat().st_mtime)
+            if t > best_t:
+                best, best_t = db, t
+    except OSError:
+        pass
+    return best
 
 TASK_KEEPER = "openhop-Keeper"
 TASK_GUARD = "openhop-Guard"
@@ -206,6 +245,8 @@ def find_opencode_cli() -> str | None:
     if env_bin and Path(env_bin).is_file():
         return env_bin
 
+    native = native_desktop_cli() if IS_WINDOWS else None
+
     # 1. Check running processes first
     try:
         import psutil
@@ -213,12 +254,12 @@ def find_opencode_cli() -> str | None:
             try:
                 name = (p.info["name"] or "").lower()
                 exe = p.info["exe"] or ""
-                # OpenCode Desktop's own window is also "OpenCode.exe" (in ai.opencode.desktop\); that's the GUI,
-                # not the CLI, so only take the CLI binary from there (resources\opencode-cli.exe).
-                parts = {p for p in re.split(r"[\\/]+", exe.lower()) if p}
-                is_desktop_gui = name == "opencode.exe" and "ai.opencode.desktop" in parts and "resources" not in parts
+                if native and _is_electron_staged_cli(exe):
+                    continue   # still running from before the update to 2.6
+                # OpenCode Desktop's own window can also be "OpenCode.exe", in whatever folder it was installed:
+                # that's the GUI, not the CLI.
                 is_cli_name = "opencode-cli" in name or name == "opencode.exe" or (not IS_WINDOWS and name == "opencode")
-                if is_cli_name and not is_own_path(exe) and not is_desktop_gui:
+                if is_cli_name and not is_own_path(exe) and not _is_desktop_exe(exe):
                     if _usable_opencode(exe):
                         return str(exe)
             except Exception:
@@ -226,18 +267,26 @@ def find_opencode_cli() -> str | None:
     except Exception:
         pass
 
-    # 2. Check standard candidate paths
+    # 2. OpenCode Desktop 2.6+ is installed: its own CLI is the one its background service runs on. An older one
+    # (a leftover of 2.5, or a separate install) could make that service restart on the wrong version.
+    # The database only migrates forward, so an older CLI must never be used on it.
+    if native:
+        return native
+
+    # Standard candidate paths
     for candidate in _OPENCODE_CANDIDATES:
         if _usable_opencode(candidate):
             return str(candidate)
 
-    # 3. Check AppData Roaming CLI versions
-    appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
-    cli_dir = appdata / "ai.opencode.desktop" / "cli"
-    if cli_dir.is_dir():
-        for p in sorted(cli_dir.rglob("opencode-cli.exe"), reverse=True):
-            if p.is_file():
-                return str(p)
+    # 3. The CLI copies OpenCode Desktop unpacks, newest version first
+    if IS_WINDOWS:
+        staged = _staged_clis()
+        if staged:
+            return str(staged[0])
+        for d in opencode_desktop_dirs():
+            for c in (d / "resources" / "opencode-cli.exe", d / "opencode-cli.exe"):
+                if _usable_opencode(c):
+                    return str(c)
 
     # 4. PATH lookup
     for name in ("opencode.exe", "opencode"):
@@ -255,13 +304,129 @@ def find_opencode_cli() -> str | None:
     return None
 
 
-def _is_desktop_exe(exe: str) -> bool:
-    """True for OpenCode Desktop (Electron: resources\app.asar beside it), False for the CLI or anything else."""
+# OpenCode Desktop comes in two builds. Up to 2.5 it's an Electron app: OpenCode.exe with resources\app.asar.
+# Since 2.6 it's a native one: opencode-desktop.exe with opencode-desktop.dll and opencode-cli.exe beside it. The 2.6
+# installer replaces the Electron files in the same folder (by default Programs\ai.opencode.desktop).
+NATIVE_DESKTOP_EXE = "opencode-desktop.exe"
+ELECTRON_DESKTOP_EXE = "OpenCode.exe"
+_DESKTOP_FOLDERS = ("ai.opencode.desktop", "OpenCode", "opencode-desktop", "@opencodedesktop", "@opencode-aidesktop")
+_UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+# The uninstall entries of 2.6+ and of the Electron builds.
+_DESKTOP_UNINSTALL_IDS = ("ai.opencode.desktop", "d074f30d-5f88-5885-b075-be1348cc7676")
+
+
+def _is_electron_desktop_exe(exe: str | Path) -> bool:
     try:
         p = Path(exe)
         return p.is_file() and (p.parent / "resources" / "app.asar").is_file()
     except Exception:
         return False
+
+
+def is_native_desktop_exe(exe: str | Path) -> bool:
+    """True for OpenCode Desktop 2.6+ (not the copy its updater keeps ready in a hidden '.…prestage-…' folder)."""
+    try:
+        p = Path(exe)
+        if IS_WINDOWS:
+            return (p.name.lower() == NATIVE_DESKTOP_EXE and not p.parent.name.startswith(".")
+                    and p.is_file() and p.with_suffix(".dll").is_file())
+        return p.name == "opencode-desktop" and p.is_file() and (p.parent / "opencode-cli").is_file()
+    except Exception:
+        return False
+
+
+def _is_desktop_exe(exe: str | Path) -> bool:
+    """True for OpenCode Desktop's window (either build), False for the CLI or anything else."""
+    return is_native_desktop_exe(exe) or _is_electron_desktop_exe(exe)
+
+
+def desktop_kind(exe: str | Path | None) -> str:
+    """"native" (2.6+), "electron" (up to 2.5) or "" when it isn't OpenCode Desktop."""
+    if not exe:
+        return ""
+    return "native" if is_native_desktop_exe(exe) else "electron" if _is_electron_desktop_exe(exe) else ""
+
+
+def _registered_desktop_dirs() -> list[Path]:
+    """Where OpenCode Desktop's installer says it is (the user can pick the folder since 2.6)."""
+    out: list[Path] = []
+    if not IS_WINDOWS:
+        return out
+    try:
+        import winreg
+    except ImportError:
+        return out
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for ident in _DESKTOP_UNINSTALL_IDS:
+            for key in (f"{_UNINSTALL_KEY}\\{ident}", f"Software\\{ident}"):
+                try:
+                    with winreg.OpenKey(hive, key) as k:
+                        raw = str(winreg.QueryValueEx(k, "InstallLocation")[0]).strip().strip('"')
+                except OSError:
+                    continue
+                if raw and Path(raw).is_absolute():
+                    out.append(Path(raw))
+    return out
+
+
+def opencode_desktop_dirs() -> list[Path]:
+    """Folders OpenCode Desktop can be installed in, most likely first (they may not exist)."""
+    dirs = _registered_desktop_dirs()
+    dirs += [LOCAL_APPDATA / "Programs" / name for name in _DESKTOP_FOLDERS]
+    dirs.append(LOCAL_APPDATA / "OpenCode")
+    for base in (r"C:\Program Files", r"C:\Program Files (x86)"):
+        dirs += [Path(base) / name for name in ("OpenCode", "ai.opencode.desktop")]
+    return list(dict.fromkeys(dirs))
+
+
+def _version_key(path: Path) -> tuple:
+    """Sort key for a staged CLI folder: '2.6.10-x64-<hash>' is newer than '2.6.7-…'."""
+    m = re.match(r"(\d+)\.(\d+)\.(\d+)", path.parent.name)
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return (tuple(int(x) for x in m.groups()) if m else (0, 0, 0), mtime)
+
+
+def _is_electron_staged_cli(exe: str | Path) -> bool:
+    """A CLI unpacked by OpenCode Desktop 2.5 or older (it stays in %APPDATA% after updating to 2.6)."""
+    appdata = os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))
+    folder = os.path.normcase(os.path.join(appdata, "ai.opencode.desktop", "cli")) + os.sep
+    return os.path.normcase(str(exe)).startswith(folder)
+
+
+def native_desktop_cli() -> str | None:
+    """The CLI of OpenCode Desktop 2.6+, or None when that isn't installed.
+
+    The app runs a copy it unpacks in %APPDATA% (so updates can replace the one beside it). That copy is missing until
+    the app is opened for the first time, and older than the one beside the app right after an update."""
+    for d in opencode_desktop_dirs():
+        if not is_native_desktop_exe(d / NATIVE_DESKTOP_EXE):
+            continue
+        beside = d / "opencode-cli.exe"
+        staged = next(iter(_staged_clis(native_only=True)), None)
+        if not _usable_opencode(beside):
+            return str(staged) if staged else None
+        try:
+            m = re.match(r"(\d+)\.(\d+)\.(\d+)", (d / "opencode-cli.version").read_text(encoding="utf-8").strip())
+        except (OSError, UnicodeDecodeError):
+            m = None
+        version = tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+        return str(staged) if staged and _version_key(staged)[0] >= version else str(beside)
+    return None
+
+
+def _staged_clis(native_only: bool = False) -> list[Path]:
+    """The opencode-cli.exe copies OpenCode Desktop unpacks in %APPDATA%, newest version first."""
+    appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    found: list[Path] = []
+    for name in ("rune-opencode.stable",) + (() if native_only else ("ai.opencode.desktop",)):
+        try:
+            found += [p for p in (appdata / name / "cli").glob("*/opencode-cli.exe") if p.is_file()]
+        except OSError:
+            pass
+    return sorted(found, key=_version_key, reverse=True)
 
 
 def find_opencode_desktop() -> str | None:
@@ -277,26 +442,20 @@ def find_opencode_desktop() -> str | None:
             try:
                 name = (p.info["name"] or "").lower()
                 exe = p.info["exe"] or ""
-                # The CLI is ALSO called opencode.exe; only the Electron app has resourcespp.asar next to it.
-                if name == "opencode.exe" and not is_own_path(exe) and _is_desktop_exe(exe):
+                # The CLI is ALSO called opencode.exe, so the name alone isn't enough.
+                if name in ("opencode.exe", NATIVE_DESKTOP_EXE) and not is_own_path(exe) and _is_desktop_exe(exe):
                     return str(exe)
             except Exception:
                 pass
     except Exception:
         pass
 
-    candidates = (
-        LOCAL_APPDATA / "Programs" / "ai.opencode.desktop" / "OpenCode.exe",
-        LOCAL_APPDATA / "Programs" / "OpenCode" / "OpenCode.exe",
-        LOCAL_APPDATA / "OpenCode" / "OpenCode.exe",
-        Path(r"C:\Program Files\OpenCode\OpenCode.exe"),
-        Path(r"C:\Program Files\ai.opencode.desktop\OpenCode.exe"),
-        Path(r"C:\Program Files (x86)\OpenCode\OpenCode.exe"),
-        Path(r"C:\Program Files (x86)\ai.opencode.desktop\OpenCode.exe"),
-    )
-    for c in candidates:
-        if c.is_file() and _is_desktop_exe(str(c)):
-            return str(c)
+    # 2. The installer's own record, then the usual folders. The native build first: when both are there, the
+    # Electron one is what an update left behind.
+    for d in opencode_desktop_dirs():
+        for name in (NATIVE_DESKTOP_EXE, ELECTRON_DESKTOP_EXE):
+            if _is_desktop_exe(d / name):
+                return str(d / name)
 
     # 3. Check Desktop and Start Menu shortcuts (.lnk)
     try:
@@ -314,7 +473,8 @@ def find_opencode_desktop() -> str | None:
                     try:
                         sc = shell.CreateShortCut(str(lnk))
                         target_path = sc.Targetpath
-                        if target_path and target_path.lower().endswith("opencode.exe") and _is_desktop_exe(target_path):
+                        if (Path(target_path or "").name.lower() in ("opencode.exe", NATIVE_DESKTOP_EXE)
+                                and _is_desktop_exe(target_path)):
                             return str(target_path)
                     except Exception:
                         pass
@@ -475,15 +635,43 @@ def preferred_warp_protocol(scope: str | None = None) -> str:
     return "masque" if (scope or current_warp_scope()) == "isolated" else "wireguard"
 
 
+def warp_settings(warp_bin: str | None = None) -> dict:
+    """WARP's current settings ({} when warp-cli doesn't answer). Read-only."""
+    rc, out = run_warp(["-j", "settings", "list"], warp_bin=warp_bin, timeout=6.0)
+    if rc == 0 and "{" in out:
+        try:
+            data = json.loads(out[out.find("{"):out.rfind("}") + 1])
+            got = data.get("settings", data)
+            return got if isinstance(got, dict) else {}
+        except Exception:
+            pass
+    return {}
+
+
+def _setting_str(value) -> str:
+    if isinstance(value, dict):
+        return ",".join(value.keys()).lower()
+    return str(value or "").lower()
+
+
 def apply_warp_mode(scope: str | None = None, warp_bin: str | None = None) -> None:
-    """Put WARP into the operation mode (and protocol) the given scope needs. Does not connect."""
+    """Put WARP into the operation mode (and protocol) the given scope needs. Does not connect.
+
+    Only writes what is different: every write is a "settings change" for WARP, which drops the tunnel
+    (status "Disconnected, Reason: Settings Changed") even when the value was already right.
+    """
     scope = scope or current_warp_scope()
+    cur = warp_settings(warp_bin=warp_bin)
+    mode_now = _setting_str(cur.get("operation_mode"))
     if scope == "isolated":
         ensure_warp_protocol("masque", warp_bin=warp_bin)
-        run_warp(["proxy", "port", str(WARP_PROXY_PORT)], warp_bin=warp_bin)
-        run_warp(["mode", "proxy"], warp_bin=warp_bin)
+        if str(cur.get("proxy_port", "")) != str(WARP_PROXY_PORT):
+            run_warp(["proxy", "port", str(WARP_PROXY_PORT)], warp_bin=warp_bin)
+        if mode_now != "proxy":
+            run_warp(["mode", "proxy"], warp_bin=warp_bin)
     else:
-        run_warp(["mode", "warp"], warp_bin=warp_bin)
+        if mode_now != "warp":
+            run_warp(["mode", "warp"], warp_bin=warp_bin)
 
 
 def warp_status(warp_bin: str | None = None) -> tuple[bool, str, str]:
@@ -530,6 +718,34 @@ def warp_status(warp_bin: str | None = None) -> tuple[bool, str, str]:
     if not raw_status and out2:
         raw_status = out2.splitlines()[0].strip()
     return connected, "", raw_status
+
+
+WARP_SERVICE = "CloudflareWARP"
+
+
+def warp_service_state() -> str:
+    """WARP's Windows service: "running", "stopped", "disabled", or "" when it can't be told (or isn't Windows).
+
+    warp-cli only talks to this service. Without it every command fails ("Unable to connect to the CloudflareWARP
+    daemon") and neither openhop nor the WARP app can connect."""
+    if not IS_WINDOWS:
+        return ""
+    try:
+        import psutil
+        info = psutil.win_service_get(WARP_SERVICE)
+        if info.status() != "stopped":   # starting counts as running: it's on its way
+            return "running"
+        return "disabled" if info.start_type() == "disabled" else "stopped"
+    except Exception:
+        return ""
+
+
+def warp_port_taken_by(status_text: str) -> str:
+    """The program using WARP's local port, when warp-cli says that's why it can't connect ("" = it doesn't)."""
+    if "bound to the proxy port" not in (status_text or "").lower():
+        return ""
+    m = re.search(r"Suspected Processes:\s*\[([^\],]+)", status_text, re.I)
+    return m.group(1).strip() if m else "?"
 
 
 _CF_V4_NETS = tuple(ipaddress.IPv4Network(n) for n in (
@@ -710,6 +926,38 @@ def bump_egress_epoch() -> None:
         pass
 
 
+# Since 2026-12-14 a free-limit refusal always says "retry in 60 to 75 minutes", at any hour and on any address:
+# OpenCode puts a random wait there on purpose, it isn't when the messages come back. Before that date the value
+# was the real time left, so anything outside this range is still used.
+MADE_UP_WAIT_MS = (3_600_000, 4_500_000)
+
+
+# With the limit card hidden, openhop's plugin inside OpenCode 2.6+ gives the refusal its own words (oc_plugin.py), so
+# OpenCode stores it as an ordinary quota error with one of these texts.
+LIMIT_NOTES = ("free limit reached on this address (openhop)", "límite gratis alcanzado en esta dirección (openhop)")
+# The same test for a row's text in opencode.db (a first filter: is_free_limit decides).
+FREE_LIMIT_SQL = "(data LIKE '%provider.free-limit%' OR (data LIKE '%provider.quota%' AND data LIKE '%openhop%'))"
+
+
+def is_free_limit(err: dict | None) -> bool:
+    """Whether a message's "error" is OpenCode's free limit."""
+    kind, text = str((err or {}).get("type") or ""), str((err or {}).get("message") or "").lower()
+    return kind == "provider.free-limit" or (kind == "provider.quota" and any(n in text for n in LIMIT_NOTES))
+
+
+def free_limit_wait(err: dict | None, data: dict | None = None) -> float:
+    """Seconds until the free messages come back according to a free-limit error, 0 = the error doesn't say.
+
+    err is the message's "error"; data the whole message (older versions kept retryAfterMs there)."""
+    try:
+        ms = float((err or {}).get("retryAfterMs", (data or {}).get("retryAfterMs")) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if ms <= 0 or MADE_UP_WAIT_MS[0] <= ms <= MADE_UP_WAIT_MS[1]:
+        return 0.0
+    return ms / 1000
+
+
 def next_free_reset(now: float | None = None) -> float:
     """When a used-up address is worth trying again.
 
@@ -760,6 +1008,17 @@ def get_egress_v6(timeout: float = 6.0) -> str:
         if info.get("warp") in ("on", "plus"):
             return info.get("ip", "")
         return ""
+    if mode == "custom":
+        from proxy_chain import custom_proxy_exit_ip
+        return custom_proxy_exit_ip(timeout)
+    if mode == "vpn":
+        # A VPN app (Norton, Proton VPN, ...): ask through its own adapter, never the plain connection.
+        try:
+            from proxy_chain import get_egress_config
+            from vpn_detect import vpn_exit_ip
+            return vpn_exit_ip(str(get_egress_config().get("vpn_id") or ""), timeout=timeout)
+        except Exception:
+            return ""
     return _get_egress_v6_other(timeout)
 
 
@@ -1098,18 +1357,24 @@ def _hop_once_inner(warp_bin: str, max_reg_tries: int = 3) -> str:
     apply_warp_mode(current_warp_scope(), warp_bin=warp_bin)
     run_warp(["connect"], warp_bin=warp_bin)
 
-    for idx in range(8):
+    # MASQUE in proxy mode can sit in "Connecting" (e.g. "Validating SOCKS proxy configuration") for a while.
+    # Giving up then made the next try rotate the keys again and start the handshake over, so the
+    # reports showed "tunnel repair failed" several times in a row. Wait longer while it's still connecting.
+    started = time.time()
+    while True:
         time.sleep(2)
-        connected, _, _ = warp_status(warp_bin)
-        if not connected:
-            continue
-        v6 = get_egress_v6(timeout=5.0)
-        if v6:
-            return v6
-        local_v6 = get_warp_local_v6()
-        if local_v6 and is_cloudflare_v6(local_v6):
-            return local_v6
-    return ""
+        connected, _, raw = warp_status(warp_bin)
+        if connected:
+            v6 = get_egress_v6(timeout=5.0)
+            if v6:
+                return v6
+            local_v6 = get_warp_local_v6()
+            if local_v6 and is_cloudflare_v6(local_v6):
+                return local_v6
+        waited = time.time() - started
+        still_connecting = "connecting" in (raw or "").lower()
+        if waited >= 45 or (waited >= 16 and not still_connecting):
+            return ""
 
 
 # ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import time
 
 from ouc_common import (
     find_opencode_cli,
+    desktop_kind,
     find_opencode_desktop,
     find_warp_cli,
     get_warp_local_v6,
@@ -91,7 +92,7 @@ def main() -> int:
     if desktop_mode:
         target = find_opencode_desktop()
         if not target:
-            print("OpenCode.exe desktop app not found.", file=sys.stderr)
+            print("OpenCode Desktop not found.", file=sys.stderr)
             return 1
     else:
         target = find_opencode_cli()
@@ -101,6 +102,13 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
+
+    from ouc_common import is_openhop_off
+    if is_openhop_off():   # master switch off: plain OpenCode on the normal connection
+        launch = [target, *args]
+        if target.lower().endswith((".cmd", ".bat")):
+            launch = [os.environ.get("COMSPEC", "cmd.exe"), "/c", *launch]
+        return subprocess.run(launch).returncode
 
     if not _needs_tunnel(args) and not desktop_mode:
         cmd = [target, *args]
@@ -128,7 +136,8 @@ def main() -> int:
 
     launch_args = list(args)
     if desktop_mode:
-        launch_args = [f"--proxy-server={proxy_url}", *launch_args]
+        if desktop_kind(target) != "native":   # a Chromium switch; 2.6+ isn't Chromium
+            launch_args = [f"--proxy-server={proxy_url}", *launch_args]
     elif _should_add_standalone(launch_args):
         launch_args = ["--standalone", *launch_args]
 

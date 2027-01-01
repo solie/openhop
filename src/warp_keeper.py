@@ -9,6 +9,7 @@ import threading
 import time
 
 from ouc_common import (
+    DEST_DIR,
     apply_warp_mode,
     current_warp_scope,
     ensure_warp_protocol,
@@ -25,6 +26,7 @@ from ouc_common import (
     record_warp_path,
     run_warp,
     trace_warp_path,
+    warp_service_state,
     warp_status,
 )
 from ouc_firewall import install_killswitch, is_killswitch_installed
@@ -34,6 +36,8 @@ TICK_SECONDS = 45
 PROXY_WATCH_SECONDS = 3.0
 # How often we check that WARP really carries the traffic (one small HTTPS request through WARP).
 PATH_CHECK_SECONDS = 20
+REPAIR_TRIES = 3        # reconnections in a row that didn't work before leaving WARP more time by itself
+REPAIR_GAP_MAX = 5 * 60
 PATH_REPAIR_GAP = 120   # don't reconnect WARP more than once per 2 minutes for this
 HEARTBEAT_FILE = KEEPER_LOG_FILE.parent / "heartbeat.txt"
 
@@ -88,7 +92,23 @@ def _desktop_brand_loop() -> None:
             last = res
         except Exception as exc:
             append_log(KEEPER_LOG_FILE, f"desktop wordmark error: {exc}")
+        try:
+            import oc_plugin
+            done = oc_plugin.sync()
+            if done:
+                append_log(KEEPER_LOG_FILE, f"plugin for OpenCode: {done}")
+        except Exception as exc:
+            append_log(KEEPER_LOG_FILE, f"plugin for OpenCode error: {exc}")
         time.sleep(120)
+
+
+def _extras_helper() -> None:
+    """Local helper for openhop's extras inside OpenCode Desktop (voice typing, site icons). 127.0.0.1 only."""
+    try:
+        import opencode_extras
+        opencode_extras.serve_forever()
+    except Exception as exc:
+        append_log(KEEPER_LOG_FILE, f"extras helper error: {exc}")
 
 
 def _egress_mode() -> str:
@@ -172,6 +192,39 @@ def _warp_path_watch(warp_bin: str) -> None:
         time.sleep(PATH_CHECK_SECONDS)
 
 
+_repair: dict = {"fails": 0, "next": 0.0, "service": ""}
+
+
+def keep_warp_up(warp_bin: str) -> None:
+    """One tick: reconnect WARP if it's down, less and less often while it doesn't work.
+
+    Every reconnection drops the connection WARP is setting up. On a slow or filtered network, doing it each tick
+    never let it finish."""
+    if warp_status(warp_bin)[0]:
+        _repair.update(fails=0, next=0.0, service="")
+        return
+    service = warp_service_state()
+    if service in ("stopped", "disabled"):
+        if _repair["service"] != service:
+            append_log(KEEPER_LOG_FILE, f"WARP's Windows service is {service}: WARP can't connect until it's turned on")
+        _repair.update(fails=0, next=0.0, service=service)
+        return
+    _repair["service"] = ""
+    now = time.time()
+    if now < _repair["next"] <= now + REPAIR_GAP_MAX:
+        return
+    if ensure_connected(warp_bin):
+        _repair.update(fails=0, next=0.0)
+        return
+    if is_keeper_paused():
+        return   # Zen Guard is changing the address: this wasn't a failed try
+    _repair["fails"] += 1
+    if _repair["fails"] >= REPAIR_TRIES:
+        gap = min(REPAIR_GAP_MAX, 90 * 2 ** (_repair["fails"] - REPAIR_TRIES))
+        _repair["next"] = time.time() + gap
+        append_log(KEEPER_LOG_FILE, f"WARP didn't connect after {_repair['fails']} tries — leaving it alone for {gap}s")
+
+
 def ensure_connected(warp_bin: str | None = None) -> bool:
     """Verify WARP connection based on active scope (isolated proxy or full TUN)."""
     if not warp_bin:
@@ -202,6 +255,8 @@ def ensure_connected(warp_bin: str | None = None) -> bool:
                 break
 
     # 3. Disconnected state: apply configuration once and connect
+    if is_keeper_paused():
+        return False   # the guard (or a manual hop) is changing the IP right now: don't touch WARP
     if scope == "isolated":
         if not mode or "proxy" not in mode.lower():
             apply_warp_mode("isolated", warp_bin=warp_bin)
@@ -219,6 +274,8 @@ def ensure_connected(warp_bin: str | None = None) -> bool:
                 pass
 
         # If still not connected after grace window, rotate keys and reset endpoints (NO nuclear registration deletion!)
+        if is_keeper_paused():
+            return False
         append_log(KEEPER_LOG_FILE, "isolated tunnel disconnected — rotating keys & reconnecting")
         run_warp(["tunnel", "endpoint", "reset"], warp_bin=warp_bin)
         run_warp(["tunnel", "rotate-keys"], warp_bin=warp_bin)
@@ -233,7 +290,7 @@ def ensure_connected(warp_bin: str | None = None) -> bool:
 
         # Only register new if registration is explicitly missing or corrupt
         raw_check = (raw or "").lower()
-        if "registration missing" in raw_check or "not registered" in raw_check:
+        if ("registration missing" in raw_check or "not registered" in raw_check) and not is_keeper_paused():
             append_log(KEEPER_LOG_FILE, "registration missing — registering fresh WARP client")
             run_warp(["registration", "new"], warp_bin=warp_bin)
             apply_warp_mode("isolated", warp_bin=warp_bin)
@@ -256,6 +313,8 @@ def ensure_connected(warp_bin: str | None = None) -> bool:
         if "connecting" not in (raw or "").lower() and not connected:
             pass
 
+    if is_keeper_paused():
+        return False
     append_log(KEEPER_LOG_FILE, "TUN tunnel disconnected — rotating keys & reconnecting")
     run_warp(["tunnel", "endpoint", "reset"], warp_bin=warp_bin)
     run_warp(["tunnel", "rotate-keys"], warp_bin=warp_bin)
@@ -269,7 +328,7 @@ def ensure_connected(warp_bin: str | None = None) -> bool:
             return True
 
     raw_check = (raw or "").lower()
-    if "registration missing" in raw_check or "not registered" in raw_check:
+    if ("registration missing" in raw_check or "not registered" in raw_check) and not is_keeper_paused():
         append_log(KEEPER_LOG_FILE, "registration missing — registering fresh TUN client")
         run_warp(["registration", "new"], warp_bin=warp_bin)
         run_warp(["mode", "warp"], warp_bin=warp_bin)
@@ -280,8 +339,34 @@ def ensure_connected(warp_bin: str | None = None) -> bool:
     return connected
 
 
+def _wireguard_loop() -> None:
+    """WireGuard files (Your VPN): keep wireproxy up while they're in use, stop it otherwise (5 s tick)."""
+    last_msg = ""
+    while True:
+        try:
+            import wg_manager
+            from proxy_chain import get_egress_config
+            cfg = get_egress_config()
+            if cfg.get("mode") == "vpn" and str(cfg.get("vpn_id") or "") == wg_manager.VPN_ID:
+                ok, msg = wg_manager.ensure_running()
+                if not ok and msg != "busy" and msg != last_msg:
+                    append_log(KEEPER_LOG_FILE, f"WireGuard: {msg}")
+                last_msg = "" if ok else msg
+            elif wg_manager.running_conf():
+                wg_manager.stop()
+                last_msg = ""
+                append_log(KEEPER_LOG_FILE, "WireGuard files not in use any more: wireproxy stopped")
+        except Exception as exc:
+            append_log(KEEPER_LOG_FILE, f"WireGuard error: {exc}")
+        time.sleep(5)
+
+
 def main() -> int:
     ensure_dirs()
+    from ouc_common import is_openhop_off
+    # The user turned openhop (or only this part) off: the logon task must not bring it back.
+    if is_openhop_off() or (DEST_DIR / "keeper.disabled").is_file():
+        return 0
     mutex = acquire_mutex(MUTEX_KEEPER)
     if mutex is None:
         return 0
@@ -295,8 +380,9 @@ def main() -> int:
     # another process that exited), which is what previously caused long ECONNREFUSED outages.
     threading.Thread(target=_proxy_watchdog, daemon=True).start()
     threading.Thread(target=_desktop_brand_loop, daemon=True).start()
-    if warp_bin:
-        threading.Thread(target=_warp_path_watch, args=(warp_bin,), daemon=True).start()
+    threading.Thread(target=_extras_helper, daemon=True).start()
+    threading.Thread(target=_wireguard_loop, daemon=True).start()
+    watching = False   # started in the loop, once WARP is there
     for _ in range(40):
         if _port_listening(SERVICE_PROXY_PORT):
             break
@@ -313,6 +399,13 @@ def main() -> int:
     while True:
         try:
             _heartbeat()
+            if not warp_bin:   # WARP may be installed while openhop is already running
+                warp_bin = find_warp_cli()
+                if warp_bin:
+                    append_log(KEEPER_LOG_FILE, "Cloudflare WARP is installed now")
+            if warp_bin and not watching:
+                watching = True
+                threading.Thread(target=_warp_path_watch, args=(warp_bin,), daemon=True).start()
             mode = "warp"
             try:
                 from proxy_chain import get_egress_config
@@ -320,9 +413,10 @@ def main() -> int:
             except Exception:
                 pass
 
+
             if mode in ("warp", "clean"):
                 if warp_bin and not is_keeper_paused():
-                    ensure_connected(warp_bin)
+                    keep_warp_up(warp_bin)
                     if is_admin() and (
                         os.environ.get("OUC_FIREWALL_KILLSWITCH") == "1"
                         or is_killswitch_installed()

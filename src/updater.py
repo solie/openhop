@@ -61,9 +61,13 @@ STAGED_EXE = UPDATE_DIR / "openhop-new.exe"
 STAGED_META = UPDATE_DIR / "staged.json"
 JUST_UPDATED = UPDATE_DIR / "just_updated.json"
 LAST_CHECK = UPDATE_DIR / "last_check.json"
+ORIGINAL_CHECK = UPDATE_DIR / "last_update_check.json"
 LOG_FILE = DEST_DIR / "logs" / "update.log"
 CHECK_EVERY = 6 * 3600
 FIRST_CHECK_AFTER = 45
+# Opening the window (or the first background check) only asks openhop.cfd again when the last check is older than
+# this: every request counts against the site's free daily quota (4.1.4).
+RECHECK_AFTER = 3600
 
 _lock = threading.Lock()
 _state: dict = {"checked": 0, "latest": "", "available": False, "ready": False, "error": "", "busy": False}
@@ -186,6 +190,15 @@ def check(download: bool = True) -> dict:
             _state["busy"] = False
 
 
+def check_if_stale(max_age: float = RECHECK_AFTER, download: bool = True) -> dict:
+    """check(), unless this process already checked less than max_age seconds ago (then just the state)."""
+    with _lock:
+        checked = float(_state.get("checked") or 0)
+    if 0 <= time.time() - checked < max_age:
+        return state()
+    return check(download=download)
+
+
 def _download(url: str, sha: str, size: int, version: str) -> None:
     UPDATE_DIR.mkdir(parents=True, exist_ok=True)
     part = UPDATE_DIR / "openhop-new.exe.part"
@@ -262,19 +275,23 @@ def take_just_updated(max_age: int = 15 * 60) -> dict:
         return {}
 
 
-def post_update_report() -> dict:
-    """The last set of checks run after an update (empty if there never was one)."""
+def post_update_report(*, original: bool = False) -> dict:
+    """The latest result, or the original automatic result before manual checks."""
     try:
-        data = json.loads(LAST_CHECK.read_text(encoding="utf-8"))
+        path = ORIGINAL_CHECK if original else LAST_CHECK
+        data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
-def save_post_update_report(report: dict) -> None:
+def save_post_update_report(report: dict, *, original: bool = False) -> None:
     try:
         UPDATE_DIR.mkdir(parents=True, exist_ok=True)
-        LAST_CHECK.write_text(json.dumps(report), encoding="utf-8")
+        path = ORIGINAL_CHECK if original else LAST_CHECK
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(report), encoding="utf-8")
+        tmp.replace(path)
     except Exception as exc:
         _log(f"could not save the post-update checks: {exc}")
 
@@ -366,7 +383,7 @@ def start_background(on_ready=None, enabled=lambda: True) -> None:
         while True:
             try:
                 if enabled():
-                    s = check(download=True)
+                    s = check_if_stale(min(RECHECK_AFTER, CHECK_EVERY / 2))
                     if s.get("ready") and on_ready and told != s.get("latest"):
                         told = s.get("latest", "")
                         on_ready(s)

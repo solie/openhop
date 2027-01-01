@@ -12,6 +12,10 @@ Safety first: a working OpenCode always beats the visual change.
 - Turning the switch off puts the original file back.
 - Also (own setting, on by default): OpenCode's "Free limit reached" card that replaces the chat box is
   switched off, because openhop has already moved to a new IP. See _banner_js.
+- Also (own setting, on by default): one <script> block with openhop's extras (voice typing button,
+  "Edit project" in a tab's menu). It only adds elements next to OpenCode's own; see opencode_extras_js.
+- OpenCode Desktop 2.6 and later is a native app with no app.asar, so none of this can be added to it. status()
+  says so ("native": True) instead of claiming that OpenCode isn't installed.
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ import struct
 import time
 from pathlib import Path
 
-from ouc_common import DEST_DIR, LOCAL_APPDATA, L, append_log
+from ouc_common import DEST_DIR, ELECTRON_DESKTOP_EXE, L, append_log, desktop_kind, find_opencode_desktop, opencode_desktop_dirs
 
 SETTING_KEY = "desktop_brand"
 MARKER = "openhop-wordmark"
@@ -189,11 +193,22 @@ def _integrity(data: bytes) -> dict:
 
 # ---------------------------------------------------------------------------------------------- finding OpenCode
 def desktop_dir() -> Path | None:
-    for d in (LOCAL_APPDATA / "Programs" / "ai.opencode.desktop", LOCAL_APPDATA / "Programs" / "OpenCode",
-              Path(r"C:\Program Files\OpenCode"), Path(r"C:\Program Files\ai.opencode.desktop")):
-        if (d / "resources" / "app.asar").is_file() and (d / "OpenCode.exe").is_file():
+    """The folder of an OpenCode Desktop that can be changed (Electron, up to 2.5)."""
+    if native_desktop():
+        return None
+    for d in opencode_desktop_dirs():
+        if (d / "resources" / "app.asar").is_file() and (d / ELECTRON_DESKTOP_EXE).is_file():
             return d
     return None
+
+
+def native_desktop() -> bool:
+    """True when the OpenCode Desktop on this PC is 2.6 or later, which openhop can't change."""
+    return desktop_kind(find_opencode_desktop()) == "native"
+
+
+def native_message() -> str:
+    return L("From OpenCode 2.6 on, openhop's plugin does this.", "Desde OpenCode 2.6 lo hace el complemento de openhop.")
 
 
 def _asar_integrity_enabled(exe: Path) -> bool | None:
@@ -284,6 +299,45 @@ def _banner_js(text: str, want: bool) -> str | None:
     return text.replace(BANNER_MARK, "")
 
 
+# ---------------------------------------------------------------------------------------------- the extras script
+EXTRAS_KEY = "opencode_extras"
+EXTRAS_MARK = "openhop-extras"
+_EXTRAS_RE = re.compile(r'<script id="openhop-extras" data-v="(\w+)">.*?</script>\n  ', re.S)
+
+
+def extras_setting_enabled() -> bool:
+    try:
+        data = json.loads((DEST_DIR / "app_settings.json").read_text(encoding="utf-8"))
+        return bool(data.get(EXTRAS_KEY, True))
+    except Exception:
+        return True
+
+
+def _extras_version(html: str) -> str:
+    m = _EXTRAS_RE.search(html)
+    return m.group(1) if m else ""
+
+
+def _extras_html(html: str, want: bool) -> str | None:
+    html = _EXTRAS_RE.sub("", html)
+    if not want:
+        return html
+    import opencode_extras_js as x
+    js = x.script()
+    if "</script" in js.lower() or "</body>" not in html:
+        return None
+    block = f'<script id="{EXTRAS_MARK}" data-v="{x.version()}">{js}</script>\n  '
+    return html.replace("</body>", block + "</body>", 1)
+
+
+def extras_current_version() -> str:
+    try:
+        import opencode_extras_js as x
+        return x.version()
+    except Exception:
+        return ""
+
+
 # ---------------------------------------------------------------------------------------------- status / apply / restore
 def _inspect(asar: Path) -> dict:
     """What's in the archive now: wordmark/banner patched?, and whether each can be patched."""
@@ -291,11 +345,12 @@ def _inspect(asar: Path) -> dict:
         header, start = _read_header(fh)
         html = _read_entry(fh, start, _entry(header, INDEX_PATH)).decode("utf-8", errors="replace")
         chunk = _find_banner_chunk(fh, header, start)
-    wordmark = MARKER in html
+    wordmark = f'<style id="{MARKER}">' in html
     banner = bool(chunk and BANNER_MARK in chunk[1])
     return {
         "wordmark": wordmark,
         "banner": banner,
+        "extras": _extras_version(html),
         "wordmark_ok": wordmark or "</head>" in html,
         "banner_ok": banner or bool(chunk and _banner_js(chunk[1], True)),
     }
@@ -303,6 +358,9 @@ def _inspect(asar: Path) -> dict:
 
 def status() -> dict:
     d = desktop_dir()
+    if not d and native_desktop():
+        return {"installed": True, "native": True, "patched": False, "supported": False, "banner_supported": False,
+                "reason": "OpenCode Desktop 2.6+ (native app, no app.asar)"}
     if not d:
         return {"installed": False, "patched": False, "supported": False, "reason": "OpenCode Desktop not found"}
     try:
@@ -312,6 +370,7 @@ def status() -> dict:
     supported = info["wordmark"] or (info["wordmark_ok"] and "new-session-wordmark" in _renderer_text_hint(d))
     return {"installed": True, "patched": info["wordmark"], "supported": supported, "reason": "",
             "banner_hidden": info["banner"], "banner_supported": info["banner_ok"],
+            "extras": bool(info["extras"]), "extras_current": info["extras"] == extras_current_version(),
             "running": desktop_running(), "backup": BACKUP_ASAR.is_file()}
 
 
@@ -331,7 +390,8 @@ def _renderer_text_hint(d: Path) -> str:
     return ""
 
 
-def _set_state(wordmark: bool | None = None, banner: bool | None = None) -> tuple[bool, str]:
+def _set_state(wordmark: bool | None = None, banner: bool | None = None,
+               extras: bool | None = None) -> tuple[bool, str]:
     """Rewrite app.asar so the wordmark / banner patches match what's asked (None = leave as it is).
 
     Changed files are appended at the end of the archive and the header points at the new copies; every other
@@ -340,6 +400,8 @@ def _set_state(wordmark: bool | None = None, banner: bool | None = None) -> tupl
     """
     d = desktop_dir()
     if not d:
+        if native_desktop():
+            return False, native_message()
         return False, L("OpenCode Desktop isn't installed.", "OpenCode Desktop no está instalado.")
     if desktop_running():
         return False, L("OpenCode Desktop is open; it will be done the next time it's closed.",
@@ -355,16 +417,24 @@ def _set_state(wordmark: bool | None = None, banner: bool | None = None) -> tupl
             header, start = _read_header(fh)
             html = _read_entry(fh, start, _entry(header, INDEX_PATH)).decode("utf-8")
             chunk = _find_banner_chunk(fh, header, start)
-        pristine = MARKER not in html and not (chunk and BANNER_MARK in chunk[1])
+        pristine = MARKER not in html and EXTRAS_MARK not in html and not (chunk and BANNER_MARK in chunk[1])
+        new_html = html
 
-        if wordmark is not None and wordmark != (MARKER in html):
+        if wordmark is not None and wordmark != (f'<style id="{MARKER}">' in html):
             if wordmark:
                 if "</head>" not in html or not _renderer_text_hint(d):
                     return False, L("This OpenCode version looks different; nothing was changed.",
                                     "Esta versión de OpenCode es distinta; no se ha cambiado nada.")
-                new_html = html.replace("</head>", style_block() + "\n  </head>", 1)
+                new_html = new_html.replace("</head>", style_block() + "\n  </head>", 1)
             else:
-                new_html = re.sub(r'<style id="' + MARKER + r'">.*?</style>\n  ', "", html, flags=re.S)
+                new_html = re.sub(r'<style id="' + MARKER + r'">.*?</style>\n  ', "", new_html, flags=re.S)
+        if extras is not None and (extras_current_version() if extras else "") != _extras_version(html):
+            got = _extras_html(new_html, extras)
+            if got is None:
+                return False, L("This OpenCode version looks different; the extras were left out.",
+                                "Esta versión de OpenCode es distinta; los extras no se han puesto.")
+            new_html = got
+        if new_html != html:
             changes[INDEX_PATH] = new_html.encode("utf-8")
         if banner is not None and chunk and banner != (BANNER_MARK in chunk[1]):
             new_js = _banner_js(chunk[1], banner)
@@ -415,7 +485,7 @@ def _set_state(wordmark: bool | None = None, banner: bool | None = None) -> tupl
             return False, L("OpenCode Desktop was opened; trying again later.",
                             "Se ha abierto OpenCode Desktop; se volverá a intentar más tarde.")
         os.replace(tmp, asar)
-        _log(f"updated {asar}: wordmark={wordmark} banner={banner}")
+        _log(f"updated {asar}: wordmark={wordmark} banner={banner} extras={extras}")
         return True, L("Done: OpenCode Desktop picks this up the next time it opens.",
                        "Hecho: OpenCode Desktop lo cogerá la próxima vez que se abra.")
     except Exception as exc:
@@ -431,7 +501,7 @@ def _nothing() -> str:
 
 def apply() -> tuple[bool, str]:
     """Add the openhop.cfd wordmark (and keep the banner patch in line with its setting)."""
-    ok, msg = _set_state(wordmark=True, banner=banner_setting_enabled())
+    ok, msg = _set_state(wordmark=True, banner=banner_setting_enabled(), extras=extras_setting_enabled())
     if ok and msg != _nothing():
         msg = L("Done: OpenCode Desktop shows openhop.cfd the next time it opens.",
                 "Hecho: OpenCode Desktop mostrará openhop.cfd la próxima vez que se abra.")
@@ -442,7 +512,7 @@ def apply() -> tuple[bool, str]:
 
 def restore() -> tuple[bool, str]:
     """Take the wordmark out (the banner patch stays if its setting is on)."""
-    ok, msg = _set_state(wordmark=False, banner=banner_setting_enabled())
+    ok, msg = _set_state(wordmark=False, banner=banner_setting_enabled(), extras=extras_setting_enabled())
     if ok:
         return True, L("OpenCode shows its own wordmark again (from the next time it opens).",
                        "OpenCode vuelve a mostrar su propio nombre (a partir de la próxima vez que se abra).")
@@ -453,18 +523,20 @@ def restore_all() -> tuple[bool, str]:
     """Put OpenCode back exactly as it was (uninstall): the original from the backup if it's good, else unpatch."""
     d = desktop_dir()
     if not d:
+        if native_desktop():
+            return True, L("OpenCode is already as it was.", "OpenCode ya está como estaba.")
         return True, L("OpenCode Desktop isn't installed.", "OpenCode Desktop no está instalado.")
     asar = d / "resources" / "app.asar"
     try:
         info = _inspect(asar)
-        if not info["wordmark"] and not info["banner"]:
+        if not info["wordmark"] and not info["banner"] and not info["extras"]:
             return True, L("OpenCode is already as it was.", "OpenCode ya está como estaba.")
         if desktop_running():
             return False, L("OpenCode Desktop is open; it will be put back the next time it's closed.",
                             "OpenCode Desktop está abierto; se dejará como estaba la próxima vez que se cierre.")
         if BACKUP_ASAR.is_file():
             b = _inspect(BACKUP_ASAR)
-            if not b["wordmark"] and not b["banner"]:
+            if not b["wordmark"] and not b["banner"] and not b["extras"]:
                 tmp = asar.with_name("app.asar.openhop-restore")
                 shutil.copy2(BACKUP_ASAR, tmp)
                 os.replace(tmp, asar)
@@ -472,7 +544,7 @@ def restore_all() -> tuple[bool, str]:
                 return True, L("OpenCode Desktop is back to how it was.", "OpenCode Desktop vuelve a estar como antes.")
     except Exception as exc:
         _log(f"restore from backup failed: {exc}")
-    return _set_state(wordmark=False, banner=False)
+    return _set_state(wordmark=False, banner=False, extras=False)
 
 
 def sync() -> str:
@@ -482,16 +554,38 @@ def sync() -> str:
         if not d or desktop_running():
             return "skip"
         info = _inspect(d / "resources" / "app.asar")
-        want_w, want_b = setting_enabled(), banner_setting_enabled()
+        want_w, want_b, want_x = setting_enabled(), banner_setting_enabled(), extras_setting_enabled()
         w = want_w if want_w != info["wordmark"] and (not want_w or status().get("supported")) else None
         b = want_b if want_b != info["banner"] and (not want_b or info["banner_ok"]) else None
-        if w is None and b is None:
+        x = want_x if (extras_current_version() if want_x else "") != info["extras"] else None
+        if w is None and b is None and x is None:
             return "ok"
-        ok, msg = _set_state(wordmark=w, banner=b)
-        return f"wordmark={w} banner={b}: {msg}"
+        ok, msg = _set_state(wordmark=w, banner=b, extras=x)
+        return f"wordmark={w} banner={b} extras={x}: {msg}"
     except Exception as exc:
         _log(f"sync error: {exc}")
     return "ok"
+
+
+def pending() -> bool:
+    """True when OpenCode Desktop is open and some change openhop wants (wordmark, limit card, extras) is still
+    waiting for it to close. Same checks as sync(), minus the writing. Used by the app's "restart OpenCode" notice."""
+    try:
+        d = desktop_dir()
+        if not d or not desktop_running():
+            return False
+        if _asar_integrity_enabled(d / "OpenCode.exe") is not False:
+            return False  # it would never be done, so a restart wouldn't help
+        info = _inspect(d / "resources" / "app.asar")
+        want_w, want_b, want_x = setting_enabled(), banner_setting_enabled(), extras_setting_enabled()
+        supported = info["wordmark"] or (info["wordmark_ok"] and "new-session-wordmark" in _renderer_text_hint(d))
+        if want_w != info["wordmark"] and (not want_w or supported):
+            return True
+        if want_b != info["banner"] and (not want_b or info["banner_ok"]):
+            return True
+        return (extras_current_version() if want_x else "") != info["extras"]
+    except Exception:
+        return False
 
 
 if __name__ == "__main__":

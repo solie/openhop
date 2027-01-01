@@ -1,10 +1,15 @@
 #!/bin/bash
-# Opencode Unlimited Usage — installer
+# openhop for Linux/macOS — installer (https://openhop.cfd)
 #
-# ONE SHOT: opencode + cloudflare warp (apt/dnf/pacman, whatever your distro
-# speaks) + TUN mode + keeper + guard + lane shim + auto-resume router +
-# self-verify. you run one line, you get a working system.
+# One shot: opencode + Cloudflare WARP (apt/dnf/pacman, whatever your distro
+# speaks) in local-proxy mode + keeper + guard + lane shim + auto-resume +
+# self-verify.
+#
+# Internal names (folders, systemd units, -hop/-doctor commands) still use the old
+# "opencode-unlimited" prefix so existing installs keep working.
 set -u
+# macOS ships no coreutils `timeout`: drop the wrapper, curl -m stays the real limit.
+command -v timeout >/dev/null 2>&1 || timeout(){ shift; "$@"; }
 
 BRAND="opencode-unlimited"
 DEST="$HOME/.local/share/$BRAND"
@@ -31,7 +36,7 @@ SRC="$(cd "$(dirname "${BASH_SOURCE[0]:-}")" 2>/dev/null && pwd)"
 
 echo ""
 echo "  ==================================================="
-echo "  openhop for Linux/macOS (v3.6.0)"
+echo "  openhop for Linux/macOS"
 echo "  openhop.cfd · based on the original by Avatar (ShadowySphinX)"
 echo "  ==================================================="
 echo ""
@@ -203,11 +208,11 @@ case "$WARP_SUDOERS" in *" "*) WARP_SUDOERS="\"$WARP_SUDOERS\"" ;; esac
 if [ "$IS_MAC" = "1" ]; then
   SUDOERS_NEED="$USER ALL=(root) NOPASSWD: $WARP_SUDOERS, /bin/launchctl kill SIGSTOP system/$KEEPER_LABEL, /bin/launchctl kill SIGCONT system/$KEEPER_LABEL, /bin/launchctl kickstart system/$KEEPER_LABEL"
 else
-  SUDOERS_NEED="$USER ALL=(root) NOPASSWD: $WARP_SUDOERS, /usr/sbin/iptables -nL OUC_LEAKGUARD, /usr/sbin/ip6tables -nL OUC_LEAKGUARD"
+  SUDOERS_NEED="$USER ALL=(root) NOPASSWD: $WARP, /usr/sbin/iptables -nL OUC_LEAKGUARD, /usr/sbin/ip6tables -nL OUC_LEAKGUARD"
 fi
 SUDOERS_NOW="$(sudo -n cat "$SUDOERS_FILE" 2>/dev/null || echo '')"
 if [ "$SUDOERS_NOW" != "$SUDOERS_NEED" ]; then
-  say "sudoers: passwordless warp-cli"
+  say "sudoers: passwordless warp-cli + read-only kill-switch verify"
   printf '%s\n' "$SUDOERS_NEED" | sudo tee "$SUDOERS_FILE" >/dev/null
   sudo chmod 440 "$SUDOERS_FILE"
   sudo visudo -c >/dev/null 2>&1 || { sudo rm -f "$SUDOERS_FILE"; die "sudoers rejected — this should never happen"; }
@@ -243,14 +248,23 @@ done
 # ---------------------------------------------------------------- background services
 if [ "$IS_MAC" = "1" ]; then
   # launchd: keeper is a root LaunchDaemon, guard is a per-user LaunchAgent.
+  # Both run the python workers the app uses (src/*.py), so the app recognises the jobs it finds.
   mkdir -p "$HOME/Library/LaunchAgents" "$DEST/keeper" "$DEST/guard" "$DEST/logs"
+  PYWORK="$DEST/scripts"
+  if [ -n "$SRC" ] && [ -d "$SRC/src" ]; then
+    cp "$SRC/src/"*.py "$PYWORK/" || die "could not copy the worker scripts"
+  fi
+  [ -f "$PYWORK/warp_keeper.py" ] \
+    || die "worker scripts missing in $PYWORK — install from a clone (the one-file curl install has no python workers yet)"
+  PY="$(command -v python3)"
 
   cat > /tmp/ouc-keeper.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$KEEPER_LABEL</string>
-  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$DEST/scripts/warp-keeper.sh</string></array>
+  <key>ProgramArguments</key><array><string>$PY</string><string>$PYWORK/warp_keeper.py</string></array>
+  <key>WorkingDirectory</key><string>$PYWORK</string>
   <key>EnvironmentVariables</key><dict><key>OUC_WARP_BIN</key><string>$WARP</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -265,7 +279,8 @@ EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$GUARD_LABEL</string>
-  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$DEST/scripts/zen-guard.sh</string></array>
+  <key>ProgramArguments</key><array><string>$PY</string><string>$PYWORK/zen_guard.py</string></array>
+  <key>WorkingDirectory</key><string>$PYWORK</string>
   <key>EnvironmentVariables</key><dict>
     <key>OUC_KEEPER_UNIT</key><string>$KEEPER_LABEL</string>
     <key>OUC_WARP_BIN</key><string>$WARP</string>
@@ -295,10 +310,10 @@ EOF
     && ok "zen-guard service (user, launchd): running" \
     || die "guard did not start — check: launchctl print gui/$(id -u)/$GUARD_LABEL"
 else
-  # ---------------------------------------------------------------- keeper (root service)
-  cat > /tmp/ouc-keeper-unit <<EOF
+# ---------------------------------------------------------------- keeper (root service)
+cat > /tmp/ouc-keeper-unit <<EOF
 [Unit]
-Description=Opencode Unlimited — warp keeper (tunnel enforce + kill-switch)
+Description=openhop — warp keeper (tunnel enforce + kill-switch)
 After=network-online.target
 Wants=network-online.target
 
@@ -310,19 +325,19 @@ RestartSec=10
 [Install]
 WantedBy=multi-user.target
 EOF
-  sudo install -m 755 "$DEST/scripts/warp-keeper.sh" /usr/local/bin/${BRAND}-keeper
-  sudo install -m 644 /tmp/ouc-keeper-unit "$UNIT_KEEPER"
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now ${BRAND}-keeper >/dev/null 2>&1
-  systemctl is-active ${BRAND}-keeper 2>/dev/null | grep -q active \
-    && ok "keeper service (root): running" \
-    || die "keeper did not start — check: systemctl status ${BRAND}-keeper"
+sudo install -m 755 "$DEST/scripts/warp-keeper.sh" /usr/local/bin/${BRAND}-keeper
+sudo install -m 644 /tmp/ouc-keeper-unit "$UNIT_KEEPER"
+sudo systemctl daemon-reload
+sudo systemctl enable --now ${BRAND}-keeper >/dev/null 2>&1
+systemctl is-active ${BRAND}-keeper 2>/dev/null | grep -q active \
+  && ok "keeper service (root): running" \
+  || die "keeper did not start — check: systemctl status ${BRAND}-keeper"
 
-  # ---------------------------------------------------------------- guard (user service)
-  mkdir -p "$HOME/.config/systemd/user"
-  cat > "$UNIT_GUARD" <<EOF
+# ---------------------------------------------------------------- guard (user service)
+mkdir -p "$HOME/.config/systemd/user"
+cat > "$UNIT_GUARD" <<EOF
 [Unit]
-Description=Opencode Unlimited — zen guard (wall watcher, auto /64 rotation)
+Description=openhop — zen guard (wall watcher, auto /64 rotation)
 After=network-online.target
 
 [Service]
@@ -335,11 +350,11 @@ RestartSec=15
 [Install]
 WantedBy=default.target
 EOF
-  systemctl --user daemon-reload
-  systemctl --user enable --now ${BRAND}-guard >/dev/null 2>&1
-  systemctl --user is-active ${BRAND}-guard 2>/dev/null | grep -q active \
-    && ok "zen-guard service (user): running" \
-    || die "guard did not start — check: systemctl --user status ${BRAND}-guard"
+systemctl --user daemon-reload
+systemctl --user enable --now ${BRAND}-guard >/dev/null 2>&1
+systemctl --user is-active ${BRAND}-guard 2>/dev/null | grep -q active \
+  && ok "zen-guard service (user): running" \
+  || die "guard did not start — check: systemctl --user status ${BRAND}-guard"
 fi
 
 # ---------------------------------------------------------------- TUI shim (the lane)
@@ -354,12 +369,12 @@ ok "opencode entry → lane (fresh edge + /64 per launch)"
 say "checking that OpenCode's traffic leaves through WARP…"
 # The lane points OpenCode at WARP's local port as an HTTP proxy, so check exactly that path.
 # (Your normal internet stays direct in proxy mode: a direct check would say warp=off and mean nothing.)
-CF_TRACE=$(curl -x http://127.0.0.1:40000 -s -m 10 https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+CF_TRACE=$(timeout 12 curl -x http://127.0.0.1:40000 -s -m 10 https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
 V6=$(echo "$CF_TRACE" | grep "^ip=" | cut -d= -f2)
 WARP_STATUS=$(echo "$CF_TRACE" | grep "^warp=" | cut -d= -f2)
 if [ -z "$V6" ]; then
   # older WARP clients: SOCKS only on that port — then OpenCode can't use it directly
-  CF_TRACE=$(curl -x socks5h://127.0.0.1:40000 -s -m 10 https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+  CF_TRACE=$(timeout 12 curl -x socks5h://127.0.0.1:40000 -s -m 10 https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
   V6=$(echo "$CF_TRACE" | grep "^ip=" | cut -d= -f2)
   WARP_STATUS=$(echo "$CF_TRACE" | grep "^warp=" | cut -d= -f2)
   [ -n "$V6" ] && bad "your WARP client only offers a SOCKS proxy — update cloudflare-warp, then run ${BRAND}-doctor"

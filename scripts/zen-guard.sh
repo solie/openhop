@@ -12,6 +12,8 @@
 #   - WARP keeps the mode the installer/keeper chose (local proxy by default): the guard never
 #     switches the whole PC into the tunnel
 set -u
+# macOS ships no coreutils `timeout`: drop the wrapper, curl -m stays the real limit.
+command -v timeout >/dev/null 2>&1 || timeout(){ shift; "$@"; }
 
 LOGF="$HOME/.local/share/opencode/log/opencode.log"
 # macOS builds of OpenCode may use the native Application Support folder instead of XDG.
@@ -83,9 +85,9 @@ set_mode(){
 # The address OpenCode really leaves with: through WARP's local proxy in proxy mode, direct in full-tunnel mode.
 cur_v6(){
   if [ "$MODE" = "warp" ]; then
-    curl -s -m 8 https://api64.ipify.org 2>/dev/null
+    timeout 10 curl -s -m 8 https://api64.ipify.org 2>/dev/null
   else
-    curl -x socks5h://127.0.0.1:40000 -s -m 8 https://api64.ipify.org 2>/dev/null
+    timeout 10 curl -x socks5h://127.0.0.1:40000 -s -m 8 https://api64.ipify.org 2>/dev/null
   fi
 }
 
@@ -228,14 +230,17 @@ def elapsed(text):
 def kill_stale(oc, sids):
     """Our earlier 'continue' runs: the ones for these chats, and any older than 30 min ('opencode run' can stay open for hours)."""
     try:
-        out = subprocess.run(["ps", "-axo", "pid=,etime=,args="], capture_output=True, text=True, timeout=5).stdout
+        if sys.platform == "darwin":
+            out = subprocess.run(["ps", "-axo", "pid=,etime=,args="], capture_output=True, text=True, timeout=5).stdout
+        else:
+            out = subprocess.run(["ps", "-eo", "pid=,etimes=,args="], capture_output=True, text=True, timeout=5).stdout
     except Exception:
         return
     for line in out.splitlines():
         parts = line.split(None, 2)
         if len(parts) < 3:
             continue
-        pid, age, args = int(parts[0]), elapsed(parts[1]), parts[2]
+        pid, age, args = int(parts[0]), elapsed(parts[1]) if ":" in parts[1] else int(parts[1]), parts[2]
         if " run " not in f" {args} " or not args.rstrip().endswith("continue") or os.path.basename(oc) not in args:
             continue
         if age > CONTINUE_MAX_AGE or any(s in args for s in sids):

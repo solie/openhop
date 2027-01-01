@@ -4,17 +4,23 @@ from __future__ import annotations
 
 import sys
 
+import pacing
 from ouc_common import (
+    L,
     find_warp_cli,
     get_egress_v6,
     get_warp_local_v6,
     hop_once,
+    is_openhop_off,
     keeper_pause_ctx,
     normalize_v6_64,
 )
 
 
 def main() -> int:
+    if is_openhop_off():
+        print(L("Turn on openhop before changing IP.", "Enciende openhop para cambiar de IP."), file=sys.stderr)
+        return 1
     warp_bin = find_warp_cli()
     if not warp_bin:
         print("warp-cli.exe not found", file=sys.stderr)
@@ -24,6 +30,9 @@ def main() -> int:
     print(f"old /64: {old_v6 or '?'}")
     print("-- rotating (keeper paused) --")
 
+    if pacing.next_address_at("warp"):
+        print(pacing.busy_message(), file=sys.stderr)
+        return 1
     with keeper_pause_ctx("zen-hop", seconds=180):
         new_v6 = hop_once(warp_bin, max_reg_tries=5)
 

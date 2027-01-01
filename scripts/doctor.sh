@@ -2,6 +2,8 @@
 # doctor — tells you what's alive and what needs attention. no fixes, just
 # the truth. run it whenever something feels off.
 set -u
+# macOS ships no coreutils `timeout`: drop the wrapper, curl -m stays the real limit.
+command -v timeout >/dev/null 2>&1 || timeout(){ shift; "$@"; }
 
 BRAND="opencode-unlimited"
 DEST="$HOME/.local/share/$BRAND"
@@ -67,14 +69,14 @@ if [ "$IS_PROXY" = "1" ]; then
   ok "kill-switch disabled in proxy mode (protects SSH connection)"
   # In isolated mode, query through proxy so we verify WARP egress without touching SSH eth0
   # the same path OpenCode uses (zen-lane.sh): WARP's port as an HTTP proxy
-  CF_TRACE=$(curl -x http://127.0.0.1:40000 -s -m 10 https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
-  if [ -z "$CF_TRACE" ] && curl -x socks5h://127.0.0.1:40000 -s -m 10 -o /dev/null https://cloudflare.com/cdn-cgi/trace 2>/dev/null; then
+  CF_TRACE=$(timeout 12 curl -x http://127.0.0.1:40000 -s -m 10 https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+  if [ -z "$CF_TRACE" ] && timeout 12 curl -x socks5h://127.0.0.1:40000 -s -m 10 -o /dev/null https://cloudflare.com/cdn-cgi/trace 2>/dev/null; then
     bad "WARP's port only speaks SOCKS here — OpenCode can't use it. Update cloudflare-warp."
   fi
   V6=$(echo "$CF_TRACE" | grep "^ip=" | cut -d= -f2)
   WARP_STATUS=$(echo "$CF_TRACE" | grep "^warp=" | cut -d= -f2)
   if [ -z "$V6" ]; then
-    V6=$(curl -x socks5h://127.0.0.1:40000 -s -m 10 https://api64.ipify.org 2>/dev/null || true)
+    V6=$(timeout 12 curl -x socks5h://127.0.0.1:40000 -s -m 10 https://api64.ipify.org 2>/dev/null || true)
   fi
 else
   if [ "$PLATFORM" = "Darwin" ]; then
@@ -87,11 +89,11 @@ else
     && ok "kill-switch v6 installed" \
     || bad "kill-switch v6 gone — keeper reinstalls it every 45s, or restart it"
   fi
-  CF_TRACE=$(curl -s -m 10 https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
+  CF_TRACE=$(timeout 12 curl -s -m 10 https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)
   V6=$(echo "$CF_TRACE" | grep "^ip=" | cut -d= -f2)
   WARP_STATUS=$(echo "$CF_TRACE" | grep "^warp=" | cut -d= -f2)
   if [ -z "$V6" ]; then
-    V6=$(curl -s -m 10 https://api64.ipify.org 2>/dev/null || true)
+    V6=$(timeout 12 curl -s -m 10 https://api64.ipify.org 2>/dev/null || true)
   fi
 fi
 

@@ -26,18 +26,18 @@ if [ "$PLATFORM" = "Darwin" ]; then
   sudo rm -f "/Library/LaunchDaemons/$KEEPER_LABEL.plist"
   ok "kill-switch: nothing to remove (the WARP app owns it on macOS)"
 else
-  systemctl --user disable --now ${BRAND}-guard.service >/dev/null 2>&1 && ok "zen-guard stopped"
-  rm -f "$HOME/.config/systemd/user/${BRAND}-guard.service"
-  systemctl --user daemon-reload >/dev/null 2>&1
+systemctl --user disable --now ${BRAND}-guard.service >/dev/null 2>&1 && ok "zen-guard stopped"
+rm -f "$HOME/.config/systemd/user/${BRAND}-guard.service"
+systemctl --user daemon-reload >/dev/null 2>&1
 
-  sudo systemctl disable --now ${BRAND}-keeper.service >/dev/null 2>&1 && ok "keeper stopped"
-  sudo rm -f "/etc/systemd/system/${BRAND}-keeper.service" "/usr/local/bin/${BRAND}-keeper"
-  sudo systemctl daemon-reload >/dev/null 2>&1
+sudo systemctl disable --now ${BRAND}-keeper.service >/dev/null 2>&1 && ok "keeper stopped"
+sudo rm -f "/etc/systemd/system/${BRAND}-keeper.service" "/usr/local/bin/${BRAND}-keeper"
+sudo systemctl daemon-reload >/dev/null 2>&1
 
-  # firewall chains — allow traffic out normally again
-  sudo iptables  -D OUTPUT -j OUC_LEAKGUARD 2>/dev/null; sudo iptables  -F OUC_LEAKGUARD 2>/dev/null; sudo iptables  -X OUC_LEAKGUARD 2>/dev/null
-  sudo ip6tables -D OUTPUT -j OUC_LEAKGUARD 2>/dev/null; sudo ip6tables -F OUC_LEAKGUARD 2>/dev/null; sudo ip6tables -X OUC_LEAKGUARD 2>/dev/null
-  ok "kill-switch removed"
+# firewall chains — allow traffic out normally again
+sudo iptables  -D OUTPUT -j OUC_LEAKGUARD 2>/dev/null; sudo iptables  -F OUC_LEAKGUARD 2>/dev/null; sudo iptables  -X OUC_LEAKGUARD 2>/dev/null
+sudo ip6tables -D OUTPUT -j OUC_LEAKGUARD 2>/dev/null; sudo ip6tables -F OUC_LEAKGUARD 2>/dev/null; sudo ip6tables -X OUC_LEAKGUARD 2>/dev/null
+ok "kill-switch removed"
 fi
 
 # sudoers entry
@@ -56,7 +56,7 @@ rm -f "$HOME/.local/bin/${BRAND}-hop" "$HOME/.local/bin/${BRAND}-doctor"
 # the scripts + state. leave warp itself installed (it's a normal system
 # package now) — disconnect the tunnel so traffic goes back to your real IP.
 rm -rf "$DEST" && ok "scripts + guard state removed"
-if [ -x "$WARP" ]; then
+if command -v "$WARP" >/dev/null 2>&1; then
   sudo "$WARP" --accept-tos disconnect >/dev/null 2>&1 && ok "warp tunnel disconnected (package left installed)"
 fi
 

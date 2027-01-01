@@ -101,7 +101,6 @@ ensure_connected(){
 ensure_guard(){
   # macOS has no iptables: WARP's own app firewall is the only kill-switch there.
   [ "$(uname -s)" = "Darwin" ] && return 0
-
   # Only install iptables leakguard in TUN mode when NOT on a remote VPS
   if [ "$MODE" != "warp" ] || [ "$IS_VPS" = "1" ]; then
     # In proxy mode or VPS, remove old leakguard rule if present to ensure SSH is never blocked

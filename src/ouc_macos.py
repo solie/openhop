@@ -150,10 +150,24 @@ def _plist(kind: str) -> str:
 """
 
 
-def service_installed(kind: str) -> bool:
+def _plist_file(kind: str) -> Path:
     if kind == "keeper":
-        return Path(f"/Library/LaunchDaemons/cfd.openhop.keeper.plist").is_file()
-    return (HOME / "Library" / "LaunchAgents" / "cfd.openhop.guard.plist").is_file()
+        return Path("/Library/LaunchDaemons/cfd.openhop.keeper.plist")
+    return HOME / "Library" / "LaunchAgents" / "cfd.openhop.guard.plist"
+
+
+def service_installed(kind: str) -> bool:
+    return _plist_file(kind).is_file()
+
+
+def service_current(kind: str) -> bool:
+    """True only when the installed job runs this build's worker, not one left by an older install."""
+    try:
+        text = _plist_file(kind).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    script = "warp_keeper.py" if kind == "keeper" else "zen_guard.py"
+    return str(SCRIPTS_DIR / script) in text
 
 
 def service_loaded(kind: str) -> bool:
@@ -164,7 +178,7 @@ def service_loaded(kind: str) -> bool:
 
 
 def service_running(kind: str) -> bool:
-    return service_installed(kind) or service_loaded(kind)
+    return service_current(kind) and (service_installed(kind) or service_loaded(kind))
 
 
 def start_service(kind: str) -> bool:

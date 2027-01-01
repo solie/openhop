@@ -272,6 +272,162 @@ def signal_tor_newnym(control_port: int = 9051) -> bool:
     return False
 
 
+TOR_CONTROL_PORT = 9051   # openhop's portable Tor (see start_portable_tor); Tor Browser uses 9151
+TOR_EXCLUDE_MAX = 200     # most exit addresses we ask Tor to skip (the newest ones)
+
+
+def _read_control_reply(sock: socket.socket, buf: bytearray) -> tuple[int, list[str]]:
+    """One Tor control-port reply: (status code, text of its lines). Handles 250-, 250+ (data) and 250 lines."""
+    lines: list[str] = []
+    in_data = False
+    while True:
+        while b"\r\n" not in buf:
+            if len(buf) > 1_000_000:
+                raise ConnectionError("Tor control reply too long")
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("Tor closed the control connection")
+            buf += chunk
+        i = buf.index(b"\r\n")
+        line = bytes(buf[:i]).decode("utf-8", errors="replace")
+        del buf[:i + 2]
+        if in_data:
+            if line == ".":
+                in_data = False
+            else:
+                lines.append(line)
+            continue
+        if len(line) < 4:
+            return 0, lines + [line]
+        lines.append(line[4:])
+        if line[3] == "+":
+            in_data = True
+        elif line[3] == " ":
+            try:
+                return int(line[:3]), lines
+            except ValueError:
+                return 0, lines
+
+
+def tor_control(commands: list[str], port: int = TOR_CONTROL_PORT,
+                timeout: float = 3.0) -> list[tuple[int, list[str]]] | None:
+    """Run control-port commands with the same login signal_tor_newnym() uses (no password).
+
+    Returns one (code, lines) per command, or None when Tor isn't there or won't let us in.
+    """
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+            buf = bytearray()
+            s.sendall(b'AUTHENTICATE ""\r\n')
+            if _read_control_reply(s, buf)[0] != 250:
+                return None
+            out = []
+            for cmd in commands:
+                if "\r" in cmd or "\n" in cmd:
+                    raise ValueError("bad control command")
+                s.sendall(cmd.encode("ascii") + b"\r\n")
+                out.append(_read_control_reply(s, buf))
+            try:
+                s.sendall(b"QUIT\r\n")
+            except OSError:
+                pass
+            return out
+    except Exception:
+        return None
+
+
+def owns_tor_control() -> bool:
+    """True only when OpenCode goes through openhop's own portable Tor and port 9051 is that same Tor.
+
+    Settings are only ever changed on this Tor: a Tor Browser or a system Tor belongs to the user (their
+    browsing, other apps), and Tor Browser can save its settings to disk, so a change could stick there.
+    """
+    if not is_portable_tor_running():
+        return False
+    if get_active_tor_target() != ("127.0.0.1", TOR_DEFAULT_SOCKS_PORT):
+        return False   # Tor Browser (9150) is the one in use: leave it alone
+    try:
+        pid = TOR_PID_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return False
+    res = tor_control(["GETINFO process/pid"])
+    if not res or res[0][0] != 250:
+        return False
+    for line in res[0][1]:
+        if line.startswith("process/pid="):
+            return line.split("=", 1)[1].strip() == pid
+    return False
+
+
+_relays_cache: dict = {"at": 0.0, "addrs": []}
+
+
+def tor_relay_addresses(max_age: float = 3600.0) -> list[str]:
+    """IPv4 addresses of the relays openhop's own Tor knows (from its consensus), cached for an hour.
+
+    Turbo uses them to turn the shared list (hashes only) back into exits Tor can skip. Empty when it isn't
+    openhop's own Tor.
+    """
+    now = time.time()
+    if _relays_cache["addrs"] and now - _relays_cache["at"] < max_age:
+        return list(_relays_cache["addrs"])
+    if not owns_tor_control():
+        return []
+    res = tor_control(["GETINFO ns/all"], timeout=15.0)
+    if not res or res[0][0] != 250:
+        return []
+    addrs: list[str] = []
+    for line in res[0][1]:
+        if line.startswith("r "):
+            parts = line.split()
+            if len(parts) >= 8:
+                addrs.append(parts[6])
+    if addrs:
+        _relays_cache.update(at=now, addrs=sorted(set(addrs)))
+    return list(_relays_cache["addrs"])
+
+
+def set_tor_exclude_exits(addrs: list[str]) -> tuple[bool, int]:
+    """Ask openhop's own Tor not to use these exit addresses (IPv4). Returns (done, how many).
+
+    SETCONF only lives in Tor's memory (gone when Tor restarts); never SAVECONF. An empty list clears it.
+    If Tor rejects the list, the option is cleared so Tor works exactly as before.
+    """
+    import ipaddress
+
+    if not owns_tor_control():
+        return False, 0
+    clean: list[str] = []
+    for a in addrs or []:
+        try:
+            ip = str(ipaddress.IPv4Address(str(a).strip()))
+        except ValueError:
+            continue
+        if ip in clean:
+            clean.remove(ip)
+        clean.append(ip)
+    clean = clean[-TOR_EXCLUDE_MAX:]
+    if not clean:
+        return _reset_exclude(), 0
+    res = tor_control([f'SETCONF ExcludeExitNodes="{",".join(clean)}"'])
+    if res and res[0][0] == 250:
+        return True, len(clean)
+    _reset_exclude()
+    return False, 0
+
+
+def _reset_exclude() -> bool:
+    res = tor_control(["RESETCONF ExcludeExitNodes"])
+    return bool(res and res[0][0] == 250)
+
+
+def clear_tor_exclude_exits() -> bool:
+    """Let openhop's own Tor use every exit again (only touches openhop's own Tor)."""
+    if not owns_tor_control():
+        return False
+    return _reset_exclude()
+
+
 def rotate_tor_circuit() -> tuple[bool, str]:
     """Rotate Tor circuit for a fresh exit node IP and reset quota."""
     # 1. Try Tor control port SIGNAL NEWNYM first (Tor Browser: 9151, System Tor: 9051)
@@ -299,15 +455,24 @@ def open_socks5_tunnel(
     socks_host: str = "127.0.0.1",
     socks_port: int = 9050,
     timeout: float = 12.0,
+    username: str = "",
+    password: str = "",
 ) -> socket.socket:
-    """Establish an upstream TCP tunnel through a SOCKS5 proxy server."""
+    """Establish an upstream TCP tunnel through a SOCKS5 proxy server (optionally with a user and password)."""
     sock = socket.create_connection((socks_host, socks_port), timeout=timeout)
-    # SOCKS5 greeting
-    sock.sendall(b"\x05\x01\x00")
+    # SOCKS5 greeting: "no login" only, or "user/password" (RFC 1929) when the proxy needs one
+    sock.sendall(b"\x05\x02\x00\x02" if username else b"\x05\x01\x00")
     resp = sock.recv(2)
-    if len(resp) < 2 or resp[0] != 5 or resp[1] != 0:
+    if len(resp) < 2 or resp[0] != 5 or resp[1] not in ((0, 2) if username else (0,)):
         sock.close()
         raise ConnectionError("SOCKS5 proxy authentication failed or invalid protocol")
+    if resp[1] == 2:
+        u, p = username.encode("utf-8")[:255], password.encode("utf-8")[:255]
+        sock.sendall(b"\x01" + bytes([len(u)]) + u + bytes([len(p)]) + p)
+        auth = sock.recv(2)
+        if len(auth) < 2 or auth[1] != 0:
+            sock.close()
+            raise ConnectionError("SOCKS5 proxy refused the user or password")
 
     # Connect command: support IPv4 (ATYP=1), IPv6 (ATYP=4), and Domain (ATYP=3)
     port_bytes = dest_port.to_bytes(2, "big")

@@ -27,14 +27,22 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 try:  # paths/version from the app when available; fall back to the same defaults otherwise
-    from ouc_common import DEST_DIR, VERSION  # type: ignore
+    from ouc_common import DEST_DIR, FREE_LIMIT_SQL, VERSION, is_free_limit, opencode_db_path  # type: ignore
 except Exception:  # pragma: no cover - only when run outside the app
     DEST_DIR = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "openhop"
     VERSION = "unknown"
+    FREE_LIMIT_SQL = "data LIKE '%provider.free-limit%'"
+
+    def is_free_limit(err):  # type: ignore[misc]
+        return (err or {}).get("type") == "provider.free-limit"
+
+    def opencode_db_path() -> Path:  # type: ignore[misc]
+        return Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 
 HOME = Path.home()
 GUARD_STATE = DEST_DIR / "guard" / "state.json"
@@ -44,11 +52,11 @@ EGRESS_FILE = DEST_DIR / "lane" / "egress_mode.json"
 STRICT_FLAG = DEST_DIR / "lane" / "strict_proxy.flag"
 APP_SETTINGS = DEST_DIR / "app_settings.json"
 OPENCODE_LOG = HOME / ".local" / "share" / "opencode" / "log" / "opencode.log"
-OPENCODE_DB = HOME / ".local" / "share" / "opencode" / "opencode.db"
 
 TRACE_HOST = "cloudflare.com"
 TRACE_PATH = "/cdn-cgi/trace"
 TRACE_URL = f"https://{TRACE_HOST}{TRACE_PATH}"
+OPENCODE_TRACE_URL = "https://opencode.ai/cdn-cgi/trace"
 PROXY_PORT = int(os.environ.get("OUC_SERVICE_PROXY_PORT", "41987"))
 SOCKS_PORT = 40000
 TRACE_TIMEOUT = 8.0
@@ -272,7 +280,16 @@ def warp_info() -> dict:
         m = re.search(r"(?i)protocol:\s*(.+)$", ln)
         if m and not protocol:
             protocol = m.group(1).strip()
-    return {"found": True, "status": status[:1500], "settings": keep[:20], "mode": mode, "protocol": protocol}
+    return {"found": True, "status": status[:1500], "settings": keep[:20], "mode": mode, "protocol": protocol,
+            "service": _warp_service()}
+
+
+def _warp_service() -> str:
+    try:
+        from ouc_common import warp_service_state
+        return warp_service_state()
+    except Exception:
+        return ""
 
 
 def egress_info() -> dict:
@@ -284,6 +301,7 @@ def egress_info() -> dict:
         "custom_proxy_count": len([p for p in str(cfg.get("custom_proxy", "")).split(",") if p.strip()])
         if cfg.get("mode") == "custom" else 0,
         "strict_proxy_flag": STRICT_FLAG.is_file(),
+        "vpn_app": cfg.get("vpn_id", "") if cfg.get("mode") == "vpn" else "",
     }
 
 
@@ -329,6 +347,30 @@ def heartbeat_ages() -> dict:
     return out
 
 
+def sign_in_tasks() -> dict:
+    """What each sign-in task runs, next to this program. A task for another program (an exe moved or deleted, a
+    Python on the PC) "starts" without a worker coming up (reports 20261129-0427, 20261129-1747, 20261130-1835)."""
+    out = {"this_program": sys.executable}
+    if sys.platform != "win32":
+        return out
+    for name, task in (("keeper", "openhop-Keeper"), ("guard", "openhop-Guard")):
+        try:
+            res = subprocess.run(["schtasks", "/Query", "/TN", task, "/XML"], capture_output=True, text=True,
+                                 errors="replace", timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as exc:
+            out[name] = f"couldn't ask Windows: {type(exc).__name__}"
+            continue
+        if res.returncode != 0:
+            out[name] = "no task"
+            continue
+        command = re.search(r"<Command>(.*?)</Command>", res.stdout or "", re.S)
+        arguments = re.search(r"<Arguments>(.*?)</Arguments>", res.stdout or "", re.S)
+        program = command.group(1).strip().strip('"') if command else ""
+        exists = "exists" if program and Path(program).is_file() else "MISSING"
+        out[name] = f"{program} {arguments.group(1).strip() if arguments else ''} ({exists})".strip()
+    return out
+
+
 def opencode_errors(limit: int = 80) -> list[str]:
     lines = _tail(OPENCODE_LOG, 6000, max_bytes=4_000_000)
     errs = [ln for ln in lines if "ERROR" in ln]
@@ -336,6 +378,7 @@ def opencode_errors(limit: int = 80) -> list[str]:
 
 
 def free_limit_rows(limit: int = 20) -> list[dict]:
+    OPENCODE_DB = opencode_db_path()
     if not OPENCODE_DB.is_file():
         return []
     rows: list[dict] = []
@@ -345,8 +388,8 @@ def free_limit_rows(limit: int = 20) -> list[dict]:
         try:
             cur = con.execute(
                 "SELECT session_id, type, time_created, data FROM session_message "
-                "WHERE data LIKE '%provider.free-limit%' AND json_valid(data) "
-                "AND json_extract(data, '$.error.type') = 'provider.free-limit' "
+                f"WHERE {FREE_LIMIT_SQL} AND json_valid(data) "
+                "AND json_extract(data, '$.error.type') IN ('provider.free-limit', 'provider.quota') "
                 "ORDER BY time_created DESC LIMIT ?", (int(limit),))
             for sid, typ, created, data in cur.fetchall():
                 try:
@@ -354,6 +397,8 @@ def free_limit_rows(limit: int = 20) -> list[dict]:
                 except Exception:
                     continue
                 err = d.get("error") or {}
+                if not is_free_limit(err):
+                    continue
                 body = ((err.get("response") or {}).get("body") or "")
                 model = (d.get("model") or {}).get("id", "") if isinstance(d.get("model"), dict) else ""
                 rows.append({
@@ -385,16 +430,27 @@ def _parse_trace(text: str) -> dict:
     return out
 
 
-def _trace_urllib(proxy: str | None) -> dict:
+def _trace_http(proxy: str | None, url: str = "") -> dict:
     t0 = time.time()
+    url = url or TRACE_URL
     try:
-        handler = urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {})
-        opener = urllib.request.build_opener(handler)
-        req = urllib.request.Request(TRACE_URL, headers={"User-Agent": f"openhop/{VERSION} report", "Cache-Control": "no-store"})
-        with opener.open(req, timeout=TRACE_TIMEOUT) as r:
-            text = r.read(4096).decode("utf-8", errors="replace")
+        curl = shutil.which("curl.exe") or shutil.which("curl")
+        agent = f"openhop/{VERSION} report"
+        if curl:
+            route = ["-x", proxy, "--noproxy", ""] if proxy else ["--noproxy", "*"]
+            text = _run([curl, "-q", *route, "-fsS", "-m", str(TRACE_TIMEOUT), "-A", agent, url],
+                        timeout=TRACE_TIMEOUT + 1)
+        else:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(url, headers={"User-Agent": agent, "Cache-Control": "no-store"})
+            if proxy:
+                req.set_proxy(urllib.parse.urlsplit(proxy).netloc, "http")
+            with opener.open(req, timeout=TRACE_TIMEOUT) as r:
+                text = r.read(4096).decode("utf-8", errors="replace")
         res = _parse_trace(text)
         res.update(ok=bool(res.get("ip")), ms=int((time.time() - t0) * 1000))
+        if not res["ok"]:
+            res["error"] = redact(text.splitlines()[0])[:200] if text else "No trace response"
         return res
     except Exception as exc:
         return {"ok": False, "error": _short_err(exc), "ms": int((time.time() - t0) * 1000)}
@@ -462,13 +518,25 @@ def _short_err(exc: BaseException) -> str:
     return redact(f"{type(exc).__name__}: {msg}")[:200]
 
 
+def _proxy_connect_ok(host: str, port: int, timeout: float = 8.0) -> bool:
+    """Does the local proxy open a tunnel to host:port? (CONNECT only, nothing is sent through it.)"""
+    try:
+        with socket.create_connection(("127.0.0.1", PROXY_PORT), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+            head = s.recv(256).decode("latin-1", errors="replace")
+            return head.startswith("HTTP/") and head.split(" ", 2)[1:2] == ["200"]
+    except Exception:
+        return False
+
+
 def egress_check() -> dict:
     """Which IP does each route leave from? Runs the three probes in parallel (<= ~8 s)."""
     results: dict[str, dict] = {}
     jobs = {
         "warp_socks_40000": lambda: _trace_socks5(SOCKS_PORT),
-        "local_proxy_41987": lambda: _trace_urllib(f"http://127.0.0.1:{PROXY_PORT}"),
-        "direct": lambda: _trace_urllib(None),
+        "local_proxy_41987": lambda: _trace_http(f"http://127.0.0.1:{PROXY_PORT}"),
+        "direct": lambda: _trace_http(None),
     }
 
     def run(name, fn):
@@ -498,10 +566,38 @@ def egress_check() -> dict:
     # A leak means OpenCode's route (the local proxy) leaves from the same address as the PC itself while
     # that address isn't WARP. With full-PC WARP both are WARP, which is fine.
     leak = None
+    opencode_held = None
+    others_direct = False
     if proxy.get("ok") and direct_ip:
         leak = proxy.get("ip") == direct_ip and direct.get("warp") != "on"
+        if leak:
+            # A VPN app (Your VPN) changes the IP of the whole PC, so "direct" leaves through it too.
+            try:
+                from proxy_chain import get_egress_config
+                cfg = get_egress_config()
+                if cfg.get("mode") == "vpn":
+                    from vpn_detect import vpn_exit_ip
+                    if proxy.get("ip") == vpn_exit_ip(str(cfg.get("vpn_id") or ""), timeout=6.0):
+                        leak = False
+            except Exception:
+                pass
+        if leak:
+            # The trace host isn't OpenCode: when the protected route is down or slow, other sites go direct by
+            # design, while OpenCode waits longer for it and is refused without it. So ask OpenCode's own site
+            # (Cloudflare serves the same trace there) which address OpenCode really leaves from.
+            others_direct = True
+            oc = _trace_http(f"http://127.0.0.1:{PROXY_PORT}", OPENCODE_TRACE_URL)
+            if oc.get("ok"):
+                results["opencode_ai"] = oc
+                opencode_held = False
+                leak = oc.get("ip") == direct_ip and oc.get("warp") != "on"
+            else:
+                opencode_held = not _proxy_connect_ok("opencode.ai", 443)
+                leak = False if opencode_held else None   # let out, but the route couldn't be read: unknown
     out = {
         "real_ip_leak": leak,
+        "opencode_held_back": opencode_held,
+        "other_sites_go_direct": others_direct,   # not a leak: only OpenCode has to stay off your own IP
         "proxy_same_as_direct": same(proxy),
         "socks_same_as_direct": same(socks),
         "proxy_same_as_socks": (proxy.get("ip") == socks.get("ip")) if proxy.get("ok") and socks.get("ok") else None,
@@ -516,6 +612,123 @@ def egress_check() -> dict:
 
 
 # ---------------------------------------------------------------- bundle
+
+def tor_info() -> dict:
+    """Why Tor does or doesn't skip used-up exits: is it openhop's own Tor, and does openhop control it?
+
+    Only facts: which kind of Tor is answering, whether port 9051 is that same Tor, and how many exits it was
+    told to skip. No paths, no IPs.
+    """
+    try:
+        import tor_manager as tm  # type: ignore
+    except Exception as exc:
+        return {"error": f"tor_manager not loaded: {_short_err(exc)}"}
+    out: dict = {}
+    try:
+        exe = tm.find_tor_exe()
+        if not exe:
+            out["tor_exe"] = "not found"
+        elif str(exe).lower().startswith(str(tm.TOR_DIR).lower()):
+            out["tor_exe"] = "openhop portable"
+        elif "tor browser" in str(exe).lower():
+            out["tor_exe"] = "Tor Browser"
+        else:
+            out["tor_exe"] = "other (system Tor)"
+        out["pid_file"] = tm.TOR_PID_FILE.is_file()
+        out["portable_running"] = tm.is_portable_tor_running()
+        out["socks_9050_alive"] = tm.test_socks5_alive(tm.TOR_DEFAULT_SOCKS_PORT)
+        out["socks_9150_alive (Tor Browser)"] = tm.test_socks5_alive(tm.TOR_BROWSER_SOCKS_PORT)
+        tgt = tm.get_active_tor_target()
+        out["used_for_opencode"] = f"port {tgt[1]}" if tgt else "none"
+        res = tm.tor_control(["GETINFO process/pid", "GETCONF ExcludeExitNodes"])
+        if res is None:
+            out["control_9051"] = "no answer (closed, or needs a password)"
+        else:
+            out["control_9051"] = "answers"
+            ctl_pid = ""
+            for line in res[0][1] if res and res[0][0] == 250 else []:
+                if line.startswith("process/pid="):
+                    ctl_pid = line.split("=", 1)[1].strip()
+            try:
+                my_pid = tm.TOR_PID_FILE.read_text(encoding="utf-8").strip()
+            except Exception:
+                my_pid = ""
+            out["control_is_openhop_tor"] = bool(ctl_pid) and ctl_pid == my_pid
+            excl = ""
+            if len(res) > 1 and res[1][0] == 250:
+                for line in res[1][1]:
+                    if line.startswith("ExcludeExitNodes"):
+                        excl = line.split("=", 1)[1].strip().strip('"') if "=" in line else ""
+            out["skipping_exits_now"] = len([x for x in excl.split(",") if x.strip()])
+        out["owns_tor_control"] = tm.owns_tor_control()
+    except Exception as exc:
+        out["error"] = _short_err(exc)
+    st = _read_json(GUARD_STATE) or {}
+    now = time.time()
+    out["used_up_exits_known_today"] = len([a for a, until in (st.get("burnt_until") or {}).items()
+                                            if a and ":" not in a and float(until or 0) > now])
+    return out
+
+
+def _opencode_install() -> str:
+    """Which OpenCode CLI openhop sends 'continue' with, its version, and every opencode*.db (which one is used).
+
+    A report said "continue doesn't get sent" while the guard log said it was; this is what tells a
+    second OpenCode install or a different database apart."""
+    lines = []
+    try:
+        from ouc_common import find_opencode_cli  # type: ignore
+        oc = find_opencode_cli()
+    except Exception as exc:
+        oc, lines = None, [f"cli lookup failed: {type(exc).__name__}"]
+    lines.append(f"cli: {oc or '(not found)'}")
+    if oc:
+        try:
+            r = subprocess.run([oc, "--version"], capture_output=True, text=True, errors="replace", timeout=15,
+                               creationflags=0x08000000 if os.name == "nt" else 0)
+            lines.append(f"cli version: {(r.stdout or r.stderr).strip()[:80]}")
+        except Exception as exc:
+            lines.append(f"cli version: failed ({type(exc).__name__})")
+    try:
+        from ouc_common import desktop_kind, find_opencode_desktop  # type: ignore
+        desktop = find_opencode_desktop()
+        lines.append(f"desktop: {desktop or '(not found)'}" + (f" ({desktop_kind(desktop)})" if desktop else ""))
+    except Exception as exc:
+        lines.append(f"desktop lookup failed: {type(exc).__name__}")
+    used = opencode_db_path()
+    lines.append(f"database openhop reads: {used.name}")
+    data_dir = used.parent
+    try:
+        for db in sorted(data_dir.glob("opencode*.db*")):
+            st = db.stat()
+            lines.append(f"  {db.name}: {st.st_size // 1024} KB, changed {_age(st.st_mtime * 1000)}")
+    except Exception as exc:
+        lines.append(f"  (couldn't list: {type(exc).__name__})")
+    storage = data_dir / "storage"
+    if storage.is_dir():
+        lines.append("  storage\\ folder present (older OpenCode kept chats there)")
+    return "\n".join(lines)
+
+
+def _continue_info() -> str:
+    """resume_result.json and the output of the newest 'opencode run … continue' (guard\\continue\\*.log)."""
+    out = []
+    res = DEST_DIR / "guard" / "resume_result.json"
+    try:
+        data = json.loads(res.read_text(encoding="utf-8"))
+        for sid, v in sorted(data.items(), key=lambda kv: -float((kv[1] or {}).get("at", 0) or 0))[:6]:
+            ok = {True: "arrived", False: "DID NOT arrive", None: "couldn't check"}.get(v.get("ok"), "?")
+            out.append(f"{sid[-8:]}: {ok} · {_age(float(v.get('at', 0) or 0) * 1000)}"
+                       + (f" · {v.get('reason')}" if v.get("reason") else ""))
+    except Exception:
+        out.append("(no results yet)")
+    logs = sorted((DEST_DIR / "guard" / "continue").glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True) \
+        if (DEST_DIR / "guard" / "continue").is_dir() else []
+    if logs:
+        out.append(f"\nnewest output ({logs[0].name[-12:]}, {_age(logs[0].stat().st_mtime * 1000)}), last 25 lines:")
+        out.extend(_tail(logs[0], 25))
+    return "\n".join(out)
+
 
 def _section(title: str, body: str) -> str:
     return f"\n===== {title} =====\n{body.rstrip()}\n"
@@ -538,6 +751,8 @@ def collect(extra: dict | None = None, live: bool = True) -> dict:
     warp = warp_info()
     egress = egress_info()
     guard = guard_summary()
+    # Only when Tor is in play: it asks Tor's control port, which takes up to a few seconds when nothing answers.
+    tor = tor_info() if (egress["mode"] == "tor" or (DEST_DIR / "tor" / "tor.pid").is_file()) else None
     hb = heartbeat_ages()
     limits = free_limit_rows(20)
     check = egress_check() if live else {"skipped": True}
@@ -559,6 +774,7 @@ def collect(extra: dict | None = None, live: bool = True) -> dict:
         "failed_hops": guard.get("failed_hops"),
         "backoff_active": guard.get("backoff_active"),
         "blacklist_count": guard.get("blacklist_count"),
+        "tor_owned": tor.get("owns_tor_control") if tor else None,
         "last_hop_age": guard.get("last_hop_age"),
         "free_limit_rows": len([r for r in limits if "status" in r]),
         "last_free_limit": ({"at": last_limit.get("at"), "age": last_limit.get("age"),
@@ -575,17 +791,22 @@ def collect(extra: dict | None = None, live: bool = True) -> dict:
         "Personal data removed on the user's PC: home path, user name, tokens, last part of every IP.\n"
     ]
     parts.append(_section("Live route check (cloudflare.com/cdn-cgi/trace)", _fmt_kv(check)))
-    parts.append(_section("Cloudflare WARP", f"warp-cli status:\n{warp.get('status', '')}\n\nsettings (mode/protocol lines):\n"
+    parts.append(_section("Cloudflare WARP", f"Windows service: {warp.get('service') or '?'}\nwarp-cli status:\n{warp.get('status', '')}\n\nsettings (mode/protocol lines):\n"
                           + "\n".join(warp.get("settings", []))))
     parts.append(_section("Connection settings", _fmt_kv(egress)))
     parts.append(_section("Auto-rotate state (guard/state.json)", _fmt_kv(guard)))
+    if tor is not None:
+        parts.append(_section("Tor (does openhop control it? used-up exits skipped?)", _fmt_kv(tor)))
     parts.append(_section("Background workers (heartbeat age)", _fmt_kv(hb)))
+    parts.append(_section("Sign-in tasks (what Windows runs for each worker)", _fmt_kv(sign_in_tasks())))
     if settings:
         parts.append(_section("App settings", _fmt_kv({k: v for k, v in settings.items() if not isinstance(v, (dict, list))})))
     if extra:
         parts.append(_section("App health panel", json.dumps(extra, indent=2, ensure_ascii=False, default=str)[:20000]))
     lim_txt = "\n".join(json.dumps(r, ensure_ascii=False) for r in limits) or "(none found)"
     parts.append(_section("Last provider.free-limit rows (opencode.db, newest first)", lim_txt))
+    parts.append(_section("OpenCode install (CLI used for 'continue', databases)", _opencode_install()))
+    parts.append(_section("Last 'continue' from openhop", _continue_info()))
     parts.append(_section("opencode.log ERROR lines (last 80)", "\n".join(opencode_errors(80)) or "(none)"))
     parts.append(_section("guard.log (last 200 lines)", "\n".join(_tail(GUARD_LOG, 200)) or "(empty)"))
     parts.append(_section("keeper.log (last 120 lines)", "\n".join(_tail(KEEPER_LOG, 120)) or "(empty)"))

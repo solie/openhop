@@ -1,5 +1,5 @@
 @echo off
-:: openhop 3.0.0 Windows uninstaller - https://openhop.cfd
+:: openhop Windows uninstaller - https://openhop.cfd
 setlocal
 set "SCRIPT_DIR=%~dp0"
 set "NOPAUSE=0"

@@ -152,10 +152,35 @@ class NoRealIpError(ConnectionRefusedError):
     """The only way out for OpenCode would be the user's own IP. Never fall back to a direct connection."""
 
 
+class CustomProxyUnavailable(ConnectionRefusedError):
+    """The user's proxy failed. Keep the request on the selected route."""
+
+
+class VpnUnavailable(NoRealIpError):
+    """OpenCode is waiting for the selected VPN."""
+
+
 NO_REAL_IP_REASON = (
     "openhop: WARP isn't protecting the connection right now, so OpenCode was not sent out with your "
     "own IP. openhop is reconnecting WARP - try again in a minute"
 )
+
+
+_fallback_logged = 0.0
+
+
+def _note_full_tunnel_fallback(exc: BaseException | None) -> None:
+    """Log (at most every 10 min) that App-only fell back to WARP's full tunnel."""
+    global _fallback_logged
+    now = time.monotonic()
+    if now - _fallback_logged > 600.0:
+        _fallback_logged = now
+        try:
+            append_log(KEEPER_LOG_FILE, "proxy: WARP's proxy (port 40000) isn't answering "
+                       f"({type(exc).__name__ if exc else 'no answer'}) but WARP's full tunnel is up: "
+                       "sending OpenCode through the WARP adapter instead")
+        except Exception:
+            pass
 
 
 def _is_strict() -> bool:
@@ -290,7 +315,12 @@ def _open_warp_direct(
                 last_exc = exc
                 if attempt < 2:
                     time.sleep(1.0)
-        if is_opencode_host:
+        if is_opencode_host and warp_state.get(wait_if_rotating=False)[0]:
+            # WARP refused proxy mode and runs as a full tunnel instead (its tunnel protocol is forced to
+            # WireGuard, e.g. "(consumer overrides) WARP tunnel protocol: WireGuard"; report 20261124-1832).
+            # Its adapter is up, so OpenCode still goes out through WARP: bound to that adapter, below.
+            _note_full_tunnel_fallback(last_exc)
+        elif is_opencode_host:
             # Never send OpenCode out with the user's own IP: that IP is usually the one that already hit
             # the free limit, so a new WARP IP would change nothing and the limit error would repeat.
             raise NoRealIpError(
@@ -332,12 +362,17 @@ def _open_warp_direct(
     except Exception:
         pass
 
-    # 4. Strict fail-closed privacy mode: only fail if explicitly enabled by user
+    # 4. OpenCode is never sent out with the user's own IP, strict mode or not. In Full TUN a plain socket
+    # still goes through WARP while its adapter is up (local_v6 set); with the adapter down it would be the
+    # real IP, which is the one that hit the limit (report 20261118-1605: WARP down, real IP out).
+    if is_opencode_host and not warp_state.get(wait_if_rotating=False)[0]:
+        raise NoRealIpError("WARP's adapter is down and Tor isn't running; not sending OpenCode out with your own IP")
+
+    # 5. Strict fail-closed privacy mode (other hosts): only fail if explicitly enabled by user
     if is_strict:
         raise ConnectionRefusedError("Cloudflare WARP tunnel unavailable (fail-closed strict mode)")
 
-    # 5. Resilient Direct Fallback:
-    # If WARP is unavailable or dropped, route directly so OpenCode NEVER throws 502/503 errors!
+    # 6. Direct path. For OpenCode this only runs while WARP's adapter is up (Full TUN: still through WARP).
     if is_opencode_host:
         try:
             _, pinned_edge = warp_state.get(wait_if_rotating=False)
@@ -369,25 +404,46 @@ def _open_upstream(
         return sock
 
     try:
-        from proxy_chain import get_egress_config, open_multi_egress_upstream
+        from proxy_chain import get_egress_config
         cfg = get_egress_config()
-        if cfg.get("mode") in ("tor", "custom"):
-            try:
-                return open_multi_egress_upstream(
-                    host,
-                    port,
-                    lambda h, p: _open_warp_direct(h, p, warp_state),
-                )
-            except NoRealIpError:
-                raise
-            except Exception as exc:
-                is_strict = os.environ.get("OUC_STRICT_PROXY") == "1" or (LANE_DIR / "strict_proxy.flag").is_file()
-                if is_strict:
-                    raise ConnectionRefusedError(f"Multi-egress ({cfg.get('mode')}) upstream error: {exc}")
-                # Fall back to resilient direct path if upstream proxy dropped
-                return _open_warp_direct(clean_host, port, warp_state)
     except Exception:
-        pass
+        cfg = {}
+    mode = cfg.get("mode")
+    if mode == "vpn":
+        # A VPN app the user has (Norton, Proton VPN, ...). Outside the try below on purpose: its
+        # "except Exception: pass" would turn the refusal into a WARP connection.
+        try:
+            from proxy_chain import open_multi_egress_upstream
+            return open_multi_egress_upstream(host, port, None)
+        except Exception as exc:
+            if (clean_host in PINNED_HOSTS or clean_host.endswith(".opencode.ai")
+                    or clean_host.endswith(".opencode.com")):
+                # The VPN is off or changing server: don't send OpenCode out with the user's own IP
+                # (that IP is the one that hit the limit). It works again as soon as the VPN is back.
+                raise VpnUnavailable("Selected VPN unavailable - reconnect it in your VPN app") from exc
+            sock = socket.create_connection((clean_host, port), timeout=8.0)
+            sock.settimeout(None)
+            return sock
+
+    if mode == "custom":
+        from proxy_chain import open_multi_egress_upstream
+        try:
+            return open_multi_egress_upstream(host, port, None)
+        except OSError as exc:
+            reason = str(exc).lower()
+            authentication = " 407 " in reason or "authentication failed" in reason
+            text = "Custom proxy authentication failed" if authentication else "Custom proxy unavailable"
+            raise CustomProxyUnavailable(text) from exc
+
+    if mode == "tor":
+        try:
+            from proxy_chain import open_multi_egress_upstream
+            return open_multi_egress_upstream(host, port, lambda h, p: _open_warp_direct(h, p, warp_state))
+        except NoRealIpError:
+            raise
+        except Exception as exc:
+            if _is_strict():
+                raise ConnectionRefusedError(f"Multi-egress ({mode}) upstream error: {exc}") from exc
 
     return _open_warp_direct(clean_host, port, warp_state)
 
@@ -434,15 +490,23 @@ def _make_handler(warp_state: _WarpState):
                         return
                 try:
                     upstream = _open_upstream(host, port, warp_state)
+                except (CustomProxyUnavailable, VpnUnavailable) as exc:
+                    self._send_err(503, str(exc))
+                    return
                 except Exception as exc:
                     if isinstance(exc, NoRealIpError):
+                        _friendly_reason(host, exc, strict=True)  # logs it
+                        self._send_err(503, NO_REAL_IP_REASON)
+                        return
+                    if _is_opencode(host):
+                        # Never retry OpenCode on a plain direct socket: that's the user's own IP.
                         _friendly_reason(host, exc, strict=True)  # logs it
                         self._send_err(503, NO_REAL_IP_REASON)
                         return
                     if _is_strict():
                         self._send_err(503, _friendly_reason(host, exc, strict=True))
                         return
-                    # Seamless direct fallback so user never gets 502/503 errors
+                    # Seamless direct fallback (not OpenCode) so other requests don't get 502/503 errors
                     try:
                         upstream = socket.create_connection((host, port), timeout=8.0)
                         upstream.settimeout(None)
@@ -470,15 +534,23 @@ def _make_handler(warp_state: _WarpState):
 
             try:
                 upstream = _open_upstream(host, port, warp_state)
+            except (CustomProxyUnavailable, VpnUnavailable) as exc:
+                self._send_err(503, str(exc))
+                return
             except Exception as exc:
                 if isinstance(exc, NoRealIpError):
+                    _friendly_reason(host, exc, strict=True)  # logs it
+                    self._send_err(503, NO_REAL_IP_REASON)
+                    return
+                if _is_opencode(host):
+                    # Never retry OpenCode on a plain direct socket: that's the user's own IP.
                     _friendly_reason(host, exc, strict=True)  # logs it
                     self._send_err(503, NO_REAL_IP_REASON)
                     return
                 if _is_strict():
                     self._send_err(503, _friendly_reason(host, exc, strict=True))
                     return
-                # Seamless direct fallback so user never gets 502/503 errors
+                # Seamless direct fallback (not OpenCode) so other requests don't get 502/503 errors
                 try:
                     upstream = socket.create_connection((host, port), timeout=8.0)
                     upstream.settimeout(None)

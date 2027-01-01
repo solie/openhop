@@ -17,6 +17,7 @@ import ctypes
 import hashlib
 import json
 import os
+import random
 import socket
 import sqlite3
 import sys
@@ -28,14 +29,14 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from ouc_common import DEST_DIR, GUARD_STATE_FILE, VERSION, append_log
+from ouc_common import DEST_DIR, GUARD_STATE_FILE, VERSION, append_log, opencode_db_path
 
 RANK_URL = "https://openhop.cfd/api/rank"
 RANK_DIR = DEST_DIR / "rank"
 KEY_FILE = RANK_DIR / "key.bin"
+RECOVER_FILE = RANK_DIR / "recover.bin"
 STATE_FILE = RANK_DIR / "state.json"
 LOG_FILE = DEST_DIR / "logs" / "rank.log"
-OPENCODE_DB = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 
 PROVIDER = "opencode"          # only the free OpenCode Zen provider counts (what openhop protects)
 BATCH = 300                    # server max per upload
@@ -43,6 +44,21 @@ MAX_BATCHES_PER_SYNC = 25      # a heavy week of backfill is ~6000 messages
 SETTLE_MS = 2 * 60 * 1000      # leave the newest 2 minutes alone: OpenCode may still be writing them
 MAX_ANSWER = 512 * 1024
 STATS_CACHE_S = 300
+# Upload pace: the server says when (next_in), kept between 30 min and a day. After a failed upload: 15 min when the
+# site is busy or unreachable (1 h for other errors), doubled for each failure in a row, up to 4 h, +-20 %.
+MIN_NEXT_IN = 30 * 60
+RETRY_BUSY = 15 * 60
+RETRY_OTHER = 3600
+RETRY_MAX = 4 * 3600
+RETRY_JITTER = 0.20
+
+
+def retry_wait(code: str, fails: int, rand: float | None = None) -> float:
+    """Seconds until the next automatic upload after `fails` failures in a row (the last one with `code`)."""
+    busy = code in ("offline", "unavailable", "busy", "http_429") or (code.startswith("http_5") and len(code) == 8)
+    base = min(RETRY_MAX, (RETRY_BUSY if busy else RETRY_OTHER) * 2 ** min(max(fails - 1, 0), 10))
+    r = random.random() if rand is None else rand
+    return base * (1 - RETRY_JITTER + 2 * RETRY_JITTER * r)
 QUIJOTE_TOKENS = 500_000       # roughly one Don Quixote
 
 _lock = threading.RLock()
@@ -119,7 +135,7 @@ def _write_state(data: dict) -> None:
 
 
 def _forget_local() -> None:
-    for p in (KEY_FILE, STATE_FILE):
+    for p in (KEY_FILE, STATE_FILE, RECOVER_FILE):
         try:
             p.unlink()
         except FileNotFoundError:
@@ -178,7 +194,7 @@ def _label() -> str:
 
 # ---------------------------------------------------------------- OpenCode data (read only)
 def _connect(db: Path | None = None):
-    path = Path(db) if db else OPENCODE_DB
+    path = Path(db) if db else opencode_db_path()
     if not path.is_file():
         return None
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
@@ -232,8 +248,17 @@ def _messages_since(mark_ms: int, now_ms: int, db: Path | None = None) -> list[l
 
 
 def _hops_total() -> int:
+    """Every new address tried. The ranking keeps this one, so nobody's number on the board goes down."""
     try:
         return max(0, int(json.loads(GUARD_STATE_FILE.read_text(encoding="utf-8")).get("hops", 0) or 0))
+    except Exception:
+        return 0
+
+
+def _good_hops_total() -> int:
+    """New addresses that really worked (shown apart; older guards don't count it yet: 0)."""
+    try:
+        return max(0, int(json.loads(GUARD_STATE_FILE.read_text(encoding="utf-8")).get("good_hops", 0) or 0))
     except Exception:
         return 0
 
@@ -253,6 +278,7 @@ def status() -> dict:
         "last_result": st.get("last_result", ""),
         "next_at": st.get("next_at", 0),
         "review": st.get("status") == "review",
+        "recovery": RECOVER_FILE.is_file(),
     }
 
 
@@ -288,6 +314,26 @@ def link_claim(code: str) -> dict:
 
 def link_start() -> dict:
     return _call("POST", "/link/start", {})
+
+
+def recovery_code(new: bool = False) -> dict:
+    """The code that gives the name back on another PC or after reinstalling Windows. The site only keeps its hash, so
+    this PC keeps the code (encrypted for this Windows user) to show it again."""
+    if not new:
+        try:
+            return {"ok": True, "code": _dpapi(RECOVER_FILE.read_bytes(), False).decode("ascii")}
+        except Exception:
+            pass
+    r = _call("POST", "/recover/start", {})
+    if r.get("ok") and r.get("code"):
+        try:
+            RANK_DIR.mkdir(parents=True, exist_ok=True)
+            RECOVER_FILE.write_bytes(_dpapi(str(r["code"]).encode("ascii"), True))
+            if sys.platform != "win32":
+                os.chmod(RECOVER_FILE, 0o600)
+        except Exception as exc:
+            append_log(LOG_FILE, f"couldn't keep the recovery code: {exc}")
+    return r
 
 
 def board(kind: str = "nocache", period: str = "week") -> dict:
@@ -372,12 +418,14 @@ def sync(force: bool = False, db: Path | None = None) -> dict:
             st["status"] = r.get("status", "ok")
             st["last_sync"] = int(time.time())
             st["last_result"] = "ok"
-            st["next_at"] = time.time() + max(300, min(24 * 3600, int(r.get("next_in", 7200) or 7200)))
+            st["next_at"] = time.time() + max(MIN_NEXT_IN, min(24 * 3600, int(r.get("next_in", 7200) or 7200)))
+            st.pop("fails", None)
             append_log(LOG_FILE, f"uploaded {total['msgs']} messages, {total['nocache']} tokens, {total['ips']} new IPs")
         else:
             code = r.get("code", "error")
             st["last_result"] = code
-            st["next_at"] = time.time() + (900 if code in ("offline", "unavailable", "busy") else 3600)
+            st["fails"] = int(st.get("fails", 0) or 0) + 1
+            st["next_at"] = time.time() + retry_wait(str(code), st["fails"])
             if code == "auth":
                 _forget_local()
                 return r
@@ -387,6 +435,8 @@ def sync(force: bool = False, db: Path | None = None) -> dict:
 
 def start_background() -> None:
     """Checks every 5 minutes whether an upload is due (the server sets the pace)."""
+    # Auto-upload removed in this build: nothing leaves this PC unless you press sync in the Ranking tab.
+    return
     def loop() -> None:
         time.sleep(30)
         while True:
@@ -456,7 +506,7 @@ def fun_stats(db: Path | None = None) -> dict:
     finally:
         conn.close()
     if not msgs:
-        return {"ok": True, "empty": True, "hops": _hops_total()}
+        return {"ok": True, "empty": True, "hops": _hops_total(), "good_hops": _good_hops_total()}
     today = datetime.now().date()
     streak = 0
     d = today if today in days else today - timedelta(days=1)
@@ -485,6 +535,7 @@ def fun_stats(db: Path | None = None) -> dict:
         "fav_model": models.most_common(1)[0][0],
         "quijotes": round(nocache / QUIJOTE_TOKENS, 1),
         "hops": _hops_total(),
+        "good_hops": _good_hops_total(),
     }
     if db is None:
         _stats_cache = (time.time(), out)
